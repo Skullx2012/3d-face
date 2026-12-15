@@ -1,5 +1,5 @@
 // Service worker: makes Avatar Cam installable and work offline after the first visit.
-const CACHE = "avatar-cam-v1";
+const CACHE = "avatar-cam-v2";
 const SHELL = ["./", "index.html", "app.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png"];
 const HEAVY = ["cdn.jsdelivr.net", "storage.googleapis.com"]; // MediaPipe code + models

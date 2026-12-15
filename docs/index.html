@@ -43,15 +43,18 @@
   #bar button:active { transform: scale(.94); background: rgba(15, 20, 30, .8); }
   @media (max-width: 560px) {
     #bar { gap: 5px; flex-wrap: nowrap; }
-    #bar button { font-size: 0; min-width: 0; flex: 1 1 0; max-width: 46px; padding: 8px 0; border-radius: 12px; }
-    #bar button span { font-size: 19px; }
+    #bar { gap: 4px; padding: 0 6px; }
+    #bar button { font-size: 10px; letter-spacing: -.2px; min-width: 0; flex: 1 1 0; max-width: 54px; padding: 6px 0 5px;
+      border-radius: 12px; white-space: nowrap; overflow: hidden; }
+    #bar button span { font-size: 18px; }
   }
   #info { position: fixed; right: 12px; bottom: max(10px, env(safe-area-inset-bottom)); font-size: 12px;
     background: rgba(15,20,30,.5); padding: 4px 9px; border-radius: 10px; color: #dde; }
-  #toast { position: fixed; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom)) + 40px); transform: translateX(-50%);
+  #toast { position: fixed; left: 50%; top: calc(var(--pad) + 62px); transform: translateX(-50%); max-width: 92vw; text-align: center;
     background: rgba(15,20,30,.8); padding: 9px 16px; border-radius: 999px; font-size: 14px; opacity: 0;
-    transition: opacity .25s; pointer-events: none; white-space: nowrap; }
+    transition: opacity .25s; pointer-events: none; }
   #toast.show { opacity: 1; }
+  #safeb { position: fixed; left: 0; bottom: 0; width: 1px; height: env(safe-area-inset-bottom); pointer-events: none; visibility: hidden; }
 </style>
 </head>
 <body>
@@ -81,6 +84,7 @@
   <div id="info"></div>
 </div>
 <div id="toast"></div>
+<div id="safeb"></div>
 
 <script type="module" src="app.js"></script>
 </body>

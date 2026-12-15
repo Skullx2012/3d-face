@@ -56,6 +56,8 @@ On the phone you can **drag** to spin, **pinch** to zoom and
 **double-tap** to reset. The buttons at the top switch between front and back
 camera, change colors, show the camera preview and tracking dots, take a photo
 to share, and change quality. After the first visit it also works offline.
+Tap the little camera picture in the corner to hide it. The screen stays on
+while you use the app, and the camera comes back by itself after you switch apps.
 
 Notes:
 - The phone version uses the phone's GPU and lowers its own quality if it

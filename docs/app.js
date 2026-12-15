@@ -21,7 +21,7 @@ const LEVELS = [
   { name: "High", dpr: 2, pose: "full", handEvery: 1, faceEvery: 1, seams: true },
   { name: "Medium", dpr: 1.5, pose: "lite", handEvery: 1, faceEvery: 1, seams: true },
   { name: "Low", dpr: 1, pose: "lite", handEvery: 2, faceEvery: 1, seams: true },
-  { name: "Potato", dpr: 0.75, pose: "lite", handEvery: 3, faceEvery: 2, seams: true },
+  { name: "Potato", dpr: 1, pose: "lite", handEvery: 3, faceEvery: 2, seams: true },
 ];
 const TARGET_FPS = 18;
 
@@ -266,11 +266,13 @@ function outlineHull(ctx, pts, line, bw) {
 }
 
 const _colorCache = new Map();
-function bandColor(c, band) {
-  const key = (c[0] | 0) * 65536 * 8 + (c[1] | 0) * 256 * 8 + (c[2] | 0) * 8 + band;
+const SHADES = 14;
+function bandColor(c, band) { // band 0 = lit ... SHADES-1 = darkest
+  const key = ((c[0] | 0) * 65536 + (c[1] | 0) * 256 + (c[2] | 0)) * 16 + band;
   let s = _colorCache.get(key);
   if (!s) {
-    const f = [c.map(v => v + (255 - v) * 0.14), c, mul(c, 0.84), mul(c, 0.7)][band];
+    const g = 1.12 - 0.44 * band / (SHADES - 1);
+    const f = g > 1 ? c.map(v => v + (255 - v) * (g - 1)) : mul(c, g);
     s = css(f);
     if (_colorCache.size > 4000) _colorCache.clear();
     _colorCache.set(key, s);
@@ -279,7 +281,7 @@ function bandColor(c, band) {
 }
 
 // Toon-shaded triangle mesh, painter-sorted, with smooth (averaged) normals.
-function drawMesh(ctx, M, tris, cols, ref, seams) {
+function drawMesh(ctx, M, tris, cols, ref, seams, outline) {
   const { V, XY } = M, nt = tris.length / 3;
   const N = new Float64Array(nt * 3), cz = new Float64Array(nt), vn = new Float64Array(V.length);
   for (let t = 0; t < nt; t++) {
@@ -303,11 +305,20 @@ function drawMesh(ctx, M, tris, cols, ref, seams) {
   for (let t = 0; t < nt; t++) if (N[t * 3 + 2] < 0.12) order.push(t);
   order.sort((p, q) => cz[q] - cz[p]);
   ctx.lineJoin = "round";
+  if (outline) { // a thick line around exactly the triangles we can see
+    const sil = new Path2D();
+    for (const t of order) {
+      const a = tris[t * 3], b = tris[t * 3 + 1], c = tris[t * 3 + 2];
+      sil.moveTo(XY[a * 2], XY[a * 2 + 1]); sil.lineTo(XY[b * 2], XY[b * 2 + 1]); sil.lineTo(XY[c * 2], XY[c * 2 + 1]); sil.closePath();
+    }
+    ctx.strokeStyle = css(outline.line); ctx.lineWidth = outline.bw * 2; ctx.stroke(sil);
+    ctx.fillStyle = css(outline.line); ctx.fill(sil);
+  }
   ctx.lineWidth = 0.8;
   for (const t of order) {
     const a = tris[t * 3], b = tris[t * 3 + 1], c = tris[t * 3 + 2];
     const lam = (lamV[a] + lamV[b] + lamV[c]) / 3;
-    const band = lam > 0.72 ? 0 : lam > 0.25 ? 1 : lam > -0.15 ? 2 : 3;
+    const band = Math.round((1 - clamp((lam + 0.25) / 1.15, 0, 1)) * (SHADES - 1));
     const col = bandColor(cols[t], band);
     ctx.beginPath();
     ctx.moveTo(XY[a * 2], XY[a * 2 + 1]); ctx.lineTo(XY[b * 2], XY[b * 2 + 1]); ctx.lineTo(XY[c * 2], XY[c * 2 + 1]);
@@ -509,7 +520,7 @@ class Avatar {
     const L = dist(midHip, midSh), ar = sw * 0.11;
 
     // Torso: a 3D shirt/pants shape lofted through rings.
-    const rings = [[-0.07, 0.30, 0.15, shirt], [0.07, 0.56, 0.24, shirt], [0.42, 0.50, 0.27, shirt],
+    const rings = [[-0.13, 0.2, 0.13, shirt], [-0.07, 0.4, 0.19, shirt], [0.02, 0.53, 0.23, shirt], [0.12, 0.56, 0.25, shirt], [0.42, 0.50, 0.27, shirt],
       [0.72, 0.43, 0.25, shirt], [0.79, 0.44, 0.25, shade(pants, 0.6)], [1.0, 0.47, 0.26, pants]];
     const N = 14, verts = [], tris = [], cols = [];
     for (const [t, wd, dp] of rings) {
@@ -533,10 +544,7 @@ class Avatar {
     }
     const center = lerp(midSh, midHip, 0.5);
     items.push([pj.view(center)[2], ctx => {
-      const M = pj.mesh(verts);
-      const xy = []; for (let i = 0; i < verts.length; i++) xy.push(xyOf(M, i));
-      outlineHull(ctx, xy, line, bw);
-      drawMesh(ctx, M, tris, cols, pj.view(center), opts.seams);
+      drawMesh(ctx, pj.mesh(verts), tris, cols, pj.view(center), opts.seams, { line, bw });
     }]);
 
     // Legs.
@@ -566,14 +574,15 @@ class Avatar {
     // Arms: upper arm + forearm + sleeve.
     for (const [sh, el, wr] of [[ls, L_EL, L_WR], [rs, R_EL, R_WR]]) {
       if (!shown[el]) continue;
-      const pts = [sh, P[el]].concat(shown[wr] ? [P[wr]] : []);
+      const sh2 = add(sh, mul(ub, ar * 0.55)); // the arm hangs from just under the top of the shoulder
+      const pts = [sh2, P[el]].concat(shown[wr] ? [P[wr]] : []);
       items.push([pj.view(mean(pts))[2] - sw * 0.15, ctx => {
         const q = pj.pts(pts);
         const parts = [limbPart(q[0].xy, q[1].xy, ar * q[0].s, ar * 0.85 * q[1].s, skin)];
         if (q.length > 2) parts.push(limbPart(q[1].xy, q[2].xy, ar * 0.85 * q[1].s, ar * 0.68 * q[2].s, skin));
         renderParts(ctx, parts, line, bw, mul(L2, ar * 0.35 * q[0].s));
         const sl = lerp(q[0].xy, q[1].xy, 0.55);
-        renderParts(ctx, [limbPart(q[0].xy, sl, ar * 1.06 * q[0].s, ar * 0.98 * q[1].s, shirt)],
+        renderParts(ctx, [limbPart(q[0].xy, sl, ar * 1.08 * q[0].s, ar * 1.0 * q[1].s, shirt)],
           line, bw, mul(L2, ar * 0.35 * q[0].s));
       }]);
     }
@@ -604,12 +613,13 @@ class Avatar {
     const labCol = { 0: skin, 1: shade(col.lips, 0.8), 2: col.lips, 3: shade(hair, 0.8), 5: hair };
     const faceCols = FACE_LABELS.map(l => labCol[l]);
     const neckTop = add(sub(c, mul(yh, fh * 0.25)), mul(zh, -fw * 0.35));
-    const neckBot = body ? lerp(body.ls, body.rs, 0.5) : sub(neckTop, mul(yh, fh * 0.6));
+    const neckBot = body ? add(lerp(body.ls, body.rs, 0.5), mul(yh, dist(body.ls, body.rs) * 0.06)) : sub(neckTop, mul(yh, fh * 0.6));
     const sw = body ? dist(body.ls, body.rs) : fw * 2.2;
 
     items.push([pj.view(c)[2] + fw * 0.15, ctx => {
       const n0 = pj.pt(neckBot), n1 = pj.pt(neckTop);
-      renderParts(ctx, [limbPart(n0.xy, n1.xy, sw * 0.13 * n0.s, sw * 0.12 * n1.s, skin)], line, bw, mul(L2, sw * 0.04 * n0.s));
+      const nr = Math.max(sw * 0.14, fw * 0.38);
+      renderParts(ctx, [limbPart(n0.xy, n1.xy, nr * n0.s, nr * 0.92 * n1.s, skin)], line, bw, mul(L2, sw * 0.04 * n0.s));
       const MS = pj.mesh(skullV), MF = pj.mesh(F);
       const ref = pj.view(skullC);
       const sil = [];
@@ -878,10 +888,32 @@ async function createTask(Cls, opts) { // try the GPU first, fall back to the CP
     } catch (e) { if (delegate === "CPU") throw e; }
   }
 }
+// Downloads with a progress readout (the browser caches them for next time).
+const dl = { got: {}, total: {} };
+function showProgress() {
+  const got = Object.values(dl.got).reduce((a, b) => a + b, 0), tot = Object.values(dl.total).reduce((a, b) => a + b, 0);
+  if (tot) status(`Downloading the tracking models… ${Math.min(100, Math.round(100 * got / tot))}% (${(got / 1e6).toFixed(1)} of ${(tot / 1e6).toFixed(1)} MB, only the first time)`);
+}
+async function fetchModel(name) {
+  const res = await fetch(MODELS[name]);
+  if (!res.ok) throw new Error(`Couldn't download the ${name} model (error ${res.status}). Check your internet and try again.`);
+  const size = +res.headers.get("content-length") || 0;
+  if (!res.body || !size) return new Uint8Array(await res.arrayBuffer());
+  dl.total[name] = size; dl.got[name] = 0;
+  const reader = res.body.getReader(), out = new Uint8Array(size);
+  let off = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (off + value.length > out.length) return new Uint8Array(await new Response(new Blob([out.slice(0, off), value])).arrayBuffer()); // size lied
+    out.set(value, off); off += value.length; dl.got[name] = off; showProgress();
+  }
+  return out.subarray(0, off);
+}
 async function getPose(name) {
   if (poseModels[name]) return poseModels[name];
   poseModels[name] = await createTask(Tasks.PoseLandmarker, {
-    baseOptions: { modelAssetPath: MODELS[name] }, runningMode: "VIDEO", numPoses: 1,
+    baseOptions: { modelAssetBuffer: await fetchModel(name) }, runningMode: "VIDEO", numPoses: 1,
   });
   return poseModels[name];
 }
@@ -905,14 +937,20 @@ async function start() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
       throw new Error("This browser can't use the camera here. Open the page over https:// in Safari or Chrome.");
     await startCamera();
-    status("Loading the tracking models (first time takes a moment)…");
+    status("Loading the tracking models…");
+    const files = Promise.all([fetchModel("face"), fetchModel("hand")]);
+    files.catch(() => {});
     Tasks = await import(`${MP_CDN}/vision_bundle.mjs`);
     vision = await Tasks.FilesetResolver.forVisionTasks(`${MP_CDN}/wasm`);
+    const pose = getPose(LEVELS[state.level].pose);
+    const [face, hand] = await files;
     [faceLm, handLm] = await Promise.all([
-      createTask(Tasks.FaceLandmarker, { baseOptions: { modelAssetPath: MODELS.face }, runningMode: "VIDEO", numFaces: 1 }),
-      createTask(Tasks.HandLandmarker, { baseOptions: { modelAssetPath: MODELS.hand }, runningMode: "VIDEO", numHands: 2 }),
-      getPose(LEVELS[state.level].pose),
+      createTask(Tasks.FaceLandmarker, { baseOptions: { modelAssetBuffer: face }, runningMode: "VIDEO", numFaces: 1 }),
+      createTask(Tasks.HandLandmarker, { baseOptions: { modelAssetBuffer: hand }, runningMode: "VIDEO", numHands: 2 }),
+      pose,
     ]);
+    status("Starting…");
+    keepAwake();
     $("start").classList.add("hidden");
     $("ui").classList.remove("hidden");
     state.started = performance.now();
@@ -924,6 +962,20 @@ async function start() {
     status("⚠️ " + (e && e.name === "NotAllowedError" ? "Camera permission was denied. Allow it in your browser settings and try again." : (e.message || e)));
   }
 }
+
+async function keepAwake() { // stop the phone dimming while you use it
+  try { if ("wakeLock" in navigator && !document.hidden) state.wake = await navigator.wakeLock.request("screen"); } catch (e) { /* not allowed */ }
+}
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden || !state.started) return;
+  keepAwake();
+  const tr = state.stream && state.stream.getVideoTracks()[0];
+  try {
+    if (!tr || tr.readyState === "ended") await startCamera(); // iPhone stops the camera in the background
+    else if (video.paused) await video.play();
+  } catch (e) { toast("Tap the screen to restart the camera"); }
+});
+canvas.addEventListener("click", () => { if (state.started && video.paused) video.play().catch(() => {}); });
 
 function wantsHands() {
   const lv = LEVELS[state.level];
@@ -1017,10 +1069,14 @@ function draw() {
     (DEBUG ? ` · track ${state.detMs.toFixed(0)}ms · draw ${(state.drawMs || 0).toFixed(0)}ms` : "");
 }
 
+function safeBottom() {
+  return $("safeb").offsetHeight; // height of the iPhone's home-bar area
+}
 function drawPreview(dpr) { // small camera picture in the corner
   const W = canvas.width, H = canvas.height, vw = video.videoWidth, vh = video.videoHeight;
-  const pw = Math.round(Math.min(W, H) * 0.32), ph = Math.round(pw * vh / vw);
-  const x = Math.round(12 * dpr), y = H - ph - Math.round(44 * dpr);
+  const pw = Math.round(Math.min(W, H) * 0.25), ph = Math.round(pw * vh / vw);
+  const x = Math.round(12 * dpr), y = H - ph - Math.round(14 * dpr) - safeBottom() * dpr;
+  state.previewBox = [x / dpr, y / dpr, pw / dpr, ph / dpr];
   ctx.save();
   ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, pw, ph, 10 * dpr) : ctx.rect(x, y, pw, ph); ctx.clip();
   if (state.facing === "user") { ctx.translate(x + pw, y); ctx.scale(-1, 1); } else ctx.translate(x, y);
@@ -1067,7 +1123,7 @@ const actions = {
     try { await startCamera(); toast(state.facing === "user" ? "Front camera" : "Back camera"); }
     catch (e) { toast("Couldn't switch camera"); state.facing = state.facing === "user" ? "environment" : "user"; }
   },
-  cam: () => { state.showCam = !state.showCam; view.dirty = true; },
+  cam: () => { state.showCam = !state.showCam; view.dirty = true; toast(state.showCam ? "Camera preview on" : "Camera preview off"); },
   dots: () => { state.showDots = !state.showDots; if (state.showDots) state.showCam = true; view.dirty = true; toast(state.showDots ? "Tracking dots on" : "Tracking dots off"); },
   photo: savePhoto,
   quality: () => setLevel((state.level + 1) % LEVELS.length),
@@ -1078,6 +1134,10 @@ $("startBtn").addEventListener("click", start);
 const pointers = new Map();
 let pinch = null, lastTap = 0;
 canvas.addEventListener("pointerdown", e => {
+  const b = state.showCam && state.previewBox;
+  if (b && e.clientX >= b[0] && e.clientX <= b[0] + b[2] && e.clientY >= b[1] && e.clientY <= b[1] + b[3]) {
+    actions.cam(); return; // tap the little camera picture to hide it
+  }
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, [e.clientX, e.clientY]);
   if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = { d: dist(a, b), z: view.zoom }; }
