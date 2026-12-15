@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Avatar Cam 3D</title>
+<meta name="description" content="Turn on your camera and get a live 3D cartoon of yourself. Runs on your device.">
+<meta name="theme-color" content="#1e2a3a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Avatar Cam">
+<style>
+  :root { color-scheme: dark; --pad: max(10px, env(safe-area-inset-top)); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #1e2a3a; color: #fff; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
+  #stage { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; display: block; }
+  #cam { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .hidden { display: none !important; }
+
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px; padding: 24px; text-align: center;
+    background: radial-gradient(circle at 50% 30%, #3d5a80 0%, #1e2a3a 70%); }
+  #start img { width: 120px; height: 120px; border-radius: 28px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+  #start h1 { margin: 0; font-size: 30px; letter-spacing: .3px; }
+  #start p { margin: 0; max-width: 420px; line-height: 1.45; color: #cfd8e3; }
+  #startBtn { font: inherit; font-size: 19px; font-weight: 600; padding: 15px 34px; border: 0; border-radius: 999px;
+    background: #ffb347; color: #1e2a3a; cursor: pointer; box-shadow: 0 6px 18px rgba(255,179,71,.35); }
+  #startBtn:disabled { opacity: .6; }
+  #status { min-height: 1.4em; font-size: 15px; color: #ffd9a0; max-width: 460px; }
+  .small { font-size: 13px; color: #9fb0c3 !important; }
+
+  #bar { position: fixed; top: var(--pad); left: 0; right: 0; display: flex; justify-content: center; gap: 8px;
+    flex-wrap: wrap; padding: 0 10px; pointer-events: none; }
+  #bar button { pointer-events: auto; font: inherit; font-size: 12px; color: #fff; border: 0; cursor: pointer;
+    background: rgba(15, 20, 30, .55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    border-radius: 14px; padding: 7px 10px 6px; min-width: 54px; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+  #bar button span { font-size: 20px; line-height: 1; }
+  #bar button:active { transform: scale(.94); background: rgba(15, 20, 30, .8); }
+  @media (max-width: 560px) {
+    #bar { gap: 5px; flex-wrap: nowrap; }
+    #bar button { font-size: 0; min-width: 0; flex: 1 1 0; max-width: 46px; padding: 8px 0; border-radius: 12px; }
+    #bar button span { font-size: 19px; }
+  }
+  #info { position: fixed; right: 12px; bottom: max(10px, env(safe-area-inset-bottom)); font-size: 12px;
+    background: rgba(15,20,30,.5); padding: 4px 9px; border-radius: 10px; color: #dde; }
+  #toast { position: fixed; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom)) + 40px); transform: translateX(-50%);
+    background: rgba(15,20,30,.8); padding: 9px 16px; border-radius: 999px; font-size: 14px; opacity: 0;
+    transition: opacity .25s; pointer-events: none; white-space: nowrap; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<video id="cam" playsinline muted autoplay></video>
+
+<div id="start">
+  <img src="icons/icon-512.png" alt="">
+  <h1>Avatar Cam 3D</h1>
+  <p>Turn on your camera and get a live 3D cartoon of yourself that copies your body, fingers and face.</p>
+  <button id="startBtn">Start camera</button>
+  <div id="status"></div>
+  <p class="small">Everything runs on your device. Your video is never uploaded.</p>
+</div>
+
+<div id="ui" class="hidden">
+  <div id="bar">
+    <button data-act="spin"><span>🔄</span>Spin</button>
+    <button data-act="theme"><span>🎨</span>Colors</button>
+    <button data-act="flip"><span>🔁</span>Camera</button>
+    <button data-act="cam"><span>🖼️</span>Preview</button>
+    <button data-act="dots"><span>✨</span>Dots</button>
+    <button data-act="photo"><span>📸</span>Photo</button>
+    <button data-act="quality"><span>⚙️</span>Quality</button>
+    <button data-act="reset"><span>🎯</span>Reset</button>
+  </div>
+  <div id="info"></div>
+</div>
+<div id="toast"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

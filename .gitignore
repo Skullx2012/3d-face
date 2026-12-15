@@ -1,0 +1,11 @@
+# Python environment made by run.bat / run.sh
+.venv/
+__pycache__/
+*.pyc
+
+# Tracking models (downloaded automatically on the first run)
+models/
+
+# Pictures saved with the P key / --image
+avatar_*.png
+avatar_out.png

@@ -1,0 +1,1327 @@
+#!/usr/bin/env python3
+"""
+Avatar Cam - turn on your webcam and get a live 3D cartoon version of you.
+
+It tracks your body, hands (every finger) and face (468 points), builds a 3D
+cartoon model from them every frame, and lets you spin around it with the
+mouse. Parts that are closer to the camera are drawn in front, so a hand in
+front of your face, or crossed arms, come out right.
+
+Quick start:   python avatar_cam.py      (or double-click run.bat on Windows)
+
+Controls (click the window first):
+    mouse drag   rotate the 3D view         double-click  reset view
+    A / D        turn left / right          W / S         tilt
+    R            reset view                 Space         auto-spin
+    C            change color theme         V             side-by-side / avatar only
+    L            tracking dots on/off       P             save a picture
+    + / -        quality up / down          H             help
+    Q / Esc      quit
+
+Options:
+    --camera 1             use another webcam
+    --quality auto|high|medium|low|potato     (default auto: lowers itself if slow)
+    --image photo.jpg      make a 3D cartoon from a photo instead (--yaw 30 to turn it)
+"""
+import argparse
+import base64
+import math
+import os
+import sys
+import threading
+import time
+import types
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+
+# Makes the Windows camera open much faster if the Media Foundation driver is used.
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    sys.exit("Missing packages. Run:  python -m pip install -r requirements.txt\n"
+             "(or on Windows just double-click run.bat)")
+
+mp = mp_tasks = vision = None  # MediaPipe is imported lazily: it is slow to import
+
+
+def load_mediapipe():
+    global mp, mp_tasks, vision
+    if mp is None:
+        try:
+            import mediapipe as _mp
+            from mediapipe.tasks import python as _tasks
+            from mediapipe.tasks.python import vision as _vision
+        except ImportError:
+            sys.exit("MediaPipe is missing. Run:  python -m pip install -r requirements.txt")
+        mp, mp_tasks, vision = _mp, _tasks, _vision
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(HERE, "models")
+_BASE = "https://storage.googleapis.com/mediapipe-models/"
+MODELS = {
+    "pose_full": ("pose_landmarker_full.task",
+                  _BASE + "pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task"),
+    "pose_lite": ("pose_landmarker_lite.task",
+                  _BASE + "pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"),
+    "face": ("face_landmarker.task",
+             _BASE + "face_landmarker/face_landmarker/float16/latest/face_landmarker.task"),
+    "hand": ("hand_landmarker.task",
+             _BASE + "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"),
+}
+
+# Quality levels. "auto" starts at High and steps down while the frame rate is too low.
+LEVELS = [
+    dict(name="High", size=480, ss=2, pose="pose_full", hand_every=1),
+    dict(name="Medium", size=480, ss=1, pose="pose_full", hand_every=1),
+    dict(name="Low", size=360, ss=1, pose="pose_lite", hand_every=1),
+    dict(name="Potato", size=270, ss=1, pose="pose_lite", hand_every=2),
+]
+TARGET_FPS = 18
+
+# Colors are BGR (OpenCV order).
+THEMES = [
+    dict(name="You (real colors)", auto=True, bg1=(70, 45, 35), bg2=(150, 115, 75),
+         skin=(150, 180, 225), hair=(40, 45, 60), shirt=(160, 110, 60), pants=(90, 60, 40),
+         shoes=(45, 45, 50), lips=(110, 110, 200), eye=(40, 80, 120), line=(28, 22, 22)),
+    dict(name="Classic", bg1=(70, 45, 35), bg2=(150, 115, 75), skin=(165, 195, 240),
+         hair=(40, 50, 80), shirt=(60, 120, 230), pants=(110, 70, 40), shoes=(40, 40, 40),
+         lips=(100, 100, 210), eye=(140, 90, 40), line=(28, 22, 22)),
+    dict(name="Alien", bg1=(30, 10, 30), bg2=(100, 40, 90), skin=(120, 215, 120),
+         hair=(60, 140, 40), shirt=(200, 80, 160), pants=(80, 40, 90), shoes=(30, 30, 30),
+         lips=(60, 120, 60), eye=(30, 200, 240), line=(20, 30, 20)),
+    dict(name="Robot", bg1=(40, 40, 40), bg2=(100, 100, 100), skin=(200, 200, 210),
+         hair=(120, 120, 130), shirt=(60, 160, 220), pants=(90, 90, 100), shoes=(50, 50, 60),
+         lips=(80, 80, 90), eye=(255, 200, 0), line=(20, 20, 20)),
+    dict(name="Sunset", bg1=(80, 60, 150), bg2=(120, 170, 255), skin=(150, 180, 230),
+         hair=(30, 30, 30), shirt=(90, 60, 200), pants=(70, 50, 50), shoes=(30, 30, 30),
+         lips=(80, 70, 200), eye=(60, 120, 60), line=(40, 20, 30)),
+]
+
+# Pose landmark indices.
+NOSE, L_EYE, R_EYE = 0, 2, 5
+L_SH, R_SH, L_EL, R_EL, L_WR, R_WR = 11, 12, 13, 14, 15, 16
+L_HIP, R_HIP, L_KN, R_KN, L_AN, R_AN, L_FT, R_FT = 23, 24, 25, 26, 27, 28, 31, 32
+
+# Face mesh landmark indices.
+FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378,
+             400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21,
+             54, 103, 67, 109]
+EYES = [  # contour starts at the outer corner; the first 9 points are the upper lid
+    [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
+    [263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249],
+]
+IRISES = (468, 473)  # centers; +1 is a point on the iris edge
+LIPS_INNER = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308,
+              324, 318, 402, 317, 14, 87, 178, 88, 95]
+CHEEKS = (50, 280)
+SKIN_SPOTS = [205, 425, 36, 266, 199, 117, 346]
+FINGERS = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]]
+
+# MediaPipe's canonical face mesh triangles, plus a region label per triangle:
+# 0 skin, 1 upper lip, 2 lower lip, 3 eyebrow, 4 hole (eye/mouth opening), 5 hair fringe.
+_TRIS = (
+    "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"
+    "M9tugyJ8EWqv/wN+Jt5R"
+)
+_LABELS = (
+    "eNrNktsOgDAIQzfE//9lIVljrXjLXjwvBAJrx+aetKAHHJM1yKg9oA+aYEF7QHtscDcDP1/RuSVgXc5ngP9qT+f67gkeMA+/"
+    "yKtdVfUrXb0za3AP3vkt2q95np21GQ0jjmebVX/v77iwAdWJAg0="
+)
+FACE_TRIS_ALL = np.frombuffer(zlib.decompress(base64.b64decode(_TRIS)), "<u2").reshape(-1, 3).astype(np.int32)
+FACE_LABELS_ALL = np.frombuffer(zlib.decompress(base64.b64decode(_LABELS)), np.uint8)
+FACE_TRIS = FACE_TRIS_ALL[FACE_LABELS_ALL != 4]
+FACE_LABELS = FACE_LABELS_ALL[FACE_LABELS_ALL != 4]
+
+AA = cv2.LINE_AA
+LIGHT2 = np.array([-0.55, -0.85]) / np.linalg.norm([-0.55, -0.85])  # 2D light: from upper-left
+LIGHT3 = np.array([-0.45, -0.6, -0.66]) / np.linalg.norm([-0.45, -0.6, -0.66])  # toward the light
+
+
+# ====================================================================== setup
+
+def ensure_model(key):
+    name, url = MODELS[key]
+    path = os.path.join(MODEL_DIR, name)
+    if not os.path.exists(path):
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        print(f"Downloading {name} (first run only)...")
+        try:
+            urllib.request.urlretrieve(url, path + ".part")
+        except Exception as e:
+            sys.exit(f"Could not download {name}: {e}\nCheck your internet connection and try again.")
+        os.replace(path + ".part", path)
+    return path
+
+
+class Trackers:
+    """The MediaPipe models. Pose models are created on first use (full / lite)."""
+
+    def __init__(self, video=True):
+        load_mediapipe()
+        self.mode = vision.RunningMode.VIDEO if video else vision.RunningMode.IMAGE
+        self.poses = {}
+        self.face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=self._base("face"), running_mode=self.mode, num_faces=1))
+        self.hand = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=self._base("hand"), running_mode=self.mode, num_hands=2))
+
+    @staticmethod
+    def _base(key):
+        return mp_tasks.BaseOptions(model_asset_path=ensure_model(key))
+
+    def pose(self, name):
+        if name not in self.poses:
+            self.poses[name] = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+                base_options=self._base(name), running_mode=self.mode, num_poses=1))
+        return self.poses[name]
+
+    def close(self):
+        for t in [self.face, self.hand, *self.poses.values()]:
+            t.close()
+
+
+# ====================================================================== small helpers
+
+def i32(p):
+    return np.round(np.asarray(p)).astype(np.int32)
+
+
+def ip(p):
+    return int(round(p[0])), int(round(p[1]))
+
+
+def unit(v):
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-9 else np.zeros_like(v)
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def shade(c, f=0.72):
+    return tuple(int(v * f) for v in c)
+
+
+def tint(c, f=0.35):
+    return tuple(int(v + (255 - v) * f) for v in c)
+
+
+def mix(a, b, t):
+    return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def capsule(a, b, r1, r2, n=10):
+    """2D tapered limb with round ends, as a polygon."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = b - a
+    th = math.atan2(d[1], d[0])
+    t1 = np.linspace(th - math.pi / 2, th + math.pi / 2, n)
+    t2 = np.linspace(th + math.pi / 2, th + 3 * math.pi / 2, n)
+    return np.vstack([b + r2 * np.stack([np.cos(t1), np.sin(t1)], 1),
+                      a + r1 * np.stack([np.cos(t2), np.sin(t2)], 1)])
+
+
+def clipped(img, poly, fn, pad=2):
+    """Run fn(roi, offset) and keep only what it paints inside poly."""
+    p = i32(poly)
+    x, y, w, h = cv2.boundingRect(p)
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = max(x - pad, 0), max(y - pad, 0), min(x + w + pad, W), min(y + h + pad, H)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = img[y0:y1, x0:x1]
+    mask = np.zeros(roi.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [p - [x0, y0]], 255)
+    tmp = roi.copy()
+    fn(tmp, np.array([x0, y0], float))
+    cv2.copyTo(tmp, mask, roi)
+
+
+def soft_dot(img, c, r, color, alpha):
+    """Soft translucent spot (blush, shine). Only paints on already drawn pixels."""
+    r = max(1, int(r))
+    x, y = ip(c)
+    pad = r * 2
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = max(x - pad, 0), max(y - pad, 0), min(x + pad, W), min(y + pad, H)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = img[y0:y1, x0:x1]
+    m = np.zeros(roi.shape[:2], np.float32)
+    cv2.circle(m, (x - x0, y - y0), r, 1.0, -1, AA)
+    m = cv2.GaussianBlur(m, (0, 0), r * 0.45 + 0.5) * alpha * (cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) > 0)
+    m = m[..., None]
+    roi[:] = (roi * (1 - m) + np.array(color, np.float32) * m).astype(np.uint8)
+
+
+def render_parts(img, parts, line, bw, shift):
+    """Cel-shaded 2D shapes: list of (poly, color, highlight) where highlight is
+    (a, b, r1, r2) for a capsule highlight stroke, or None. Outlines go first so
+    joined parts look like one piece."""
+    bw = max(1, int(round(bw)))
+    for poly, _, _ in parts:
+        cv2.polylines(img, [i32(poly)], True, line, bw * 2, AA)
+    for poly, color, hl in parts:
+        cv2.fillPoly(img, [i32(poly)], shade(color), AA)
+        clipped(img, poly, lambda t, o, poly=poly, color=color:
+                cv2.fillPoly(t, [i32(poly + shift - o)], color, AA))
+        if hl is not None:
+            a, b, r1, r2 = hl
+            d = unit(b - a)
+            n = np.array([-d[1], d[0]])
+            if n @ LIGHT2 < 0:
+                n = -n
+            if np.linalg.norm(b - a) > (r1 + r2):
+                p0, p1 = lerp(a, b, 0.15) + n * r1 * 0.45, lerp(a, b, 0.85) + n * r2 * 0.45
+                hl_col = mix(color, (255, 255, 255), 0.3 if sum(color) > 240 else 0.12)
+                cv2.line(img, ip(p0), ip(p1), hl_col, max(1, int((r1 + r2) * 0.09)), AA)
+
+
+def limb_part(a, b, r1, r2, color):
+    return (capsule(a, b, r1, r2), color, (np.asarray(a, float), np.asarray(b, float), r1, r2))
+
+
+# ====================================================================== tracking quality
+
+class OneEuro:
+    """One Euro filter: smooths jitter when you hold still, but follows quickly
+    when you move (much less lag than plain smoothing)."""
+
+    def __init__(self, min_cutoff=1.3, beta=0.05, d_cutoff=1.0):
+        self.mc, self.beta, self.dc = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+
+    @staticmethod
+    def _alpha(dt, cutoff):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        if self.x is None or self.x.shape != x.shape:
+            self.x, self.dx, self.t = x.copy(), np.zeros_like(x), t
+            return self.x
+        dt = t - self.t
+        if dt <= 0:
+            return self.x
+        dx = (x - self.x) / dt
+        ad = self._alpha(dt, self.dc)
+        self.dx = ad * dx + (1 - ad) * self.dx
+        speed = np.linalg.norm(self.dx, axis=-1, keepdims=True)
+        a = self._alpha(dt, self.mc + self.beta * speed)
+        self.x = a * x + (1 - a) * self.x
+        self.t = t
+        return self.x
+
+
+# ====================================================================== 3D view
+
+class View:
+    def __init__(self):
+        self.yaw = self.pitch = 0.0
+        self.spin = False
+
+    def reset(self):
+        self.yaw = self.pitch = 0.0
+        self.spin = False
+
+    def matrix(self):
+        cy, sy = math.cos(math.radians(self.yaw)), math.sin(math.radians(self.yaw))
+        cp, sp = math.cos(math.radians(self.pitch)), math.sin(math.radians(self.pitch))
+        ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+        rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+        return rx @ ry
+
+
+class Projector:
+    """World (image-aligned pixels, z = depth away from the camera) -> rotated
+    view space -> screen pixels (with mild perspective)."""
+
+    def __init__(self, R, pivot, width, ss):
+        self.R, self.pivot, self.ss = R, pivot, ss
+        self.f = width * 3.0
+
+    def view(self, P):
+        return (np.asarray(P, float) - self.pivot) @ self.R.T
+
+    def screen(self, V):
+        z = np.maximum(self.f + V[..., 2], self.f * 0.2)
+        s = self.f / z
+        xy = (self.pivot[:2] + V[..., :2] * s[..., None]) * self.ss
+        return xy, s * self.ss
+
+    def __call__(self, P):
+        V = self.view(P)
+        xy, s = self.screen(V)
+        return V, xy, s
+
+
+def draw_mesh(img, V, XY, tris, cols, ref, cull=True):
+    """Toon-shaded triangle mesh, painter-sorted. V: view-space verts, XY: screen
+    verts, cols: (N,3) base color per triangle, ref: a point inside the shape."""
+    A, B, C = V[tris[:, 0]], V[tris[:, 1]], V[tris[:, 2]]
+    n = np.cross(B - A, C - A)
+    cen = (A + B + C) / 3
+    flip = np.einsum("ij,ij->i", n, cen - ref) < 0
+    n[flip] *= -1
+    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-9
+    order = np.argsort(-cen[:, 2])
+    if cull:
+        order = order[n[order, 2] < 0.12]
+    # Smooth shading: average the normals at each corner, so the surface looks
+    # soft instead of faceted.
+    vn = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(vn, tris[:, k], n)
+    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-9
+    lam = (vn @ LIGHT3)[tris].mean(1)
+    cols = np.asarray(cols, np.float32)
+    lit = np.where((lam > 0.72)[:, None], cols + (255 - cols) * 0.14,
+                   np.where((lam > 0.25)[:, None], cols,
+                            np.where((lam > -0.15)[:, None], cols * 0.84, cols * 0.7)))
+    lit = lit.astype(np.int32).tolist()
+    pts = np.round(XY[tris] * 4).astype(np.int32)  # 2 bits of sub-pixel precision
+    for i in order:
+        cv2.fillConvexPoly(img, pts[i], lit[i], cv2.LINE_8, 2)
+    return order
+
+
+def outline_hull(img, XY, line, bw):
+    if len(XY) >= 3:
+        hull = cv2.convexHull(i32(XY).reshape(-1, 1, 2))
+        cv2.polylines(img, [hull], True, line, max(2, int(round(bw * 2))), AA)
+
+
+def _sphere(nlat=10, nlon=18):
+    verts = [(0, 1, 0)]
+    for i in range(1, nlat):
+        th = math.pi * i / nlat
+        for j in range(nlon):
+            ph = 2 * math.pi * j / nlon
+            verts.append((math.sin(th) * math.cos(ph), math.cos(th), math.sin(th) * math.sin(ph)))
+    verts.append((0, -1, 0))
+    tris = []
+    for j in range(nlon):
+        tris.append((0, 1 + j, 1 + (j + 1) % nlon))
+    for i in range(nlat - 2):
+        for j in range(nlon):
+            a, b = 1 + i * nlon + j, 1 + i * nlon + (j + 1) % nlon
+            c, d = a + nlon, b + nlon
+            tris += [(a, c, b), (b, c, d)]
+    last = len(verts) - 1
+    base = 1 + (nlat - 2) * nlon
+    for j in range(nlon):
+        tris.append((last, base + (j + 1) % nlon, base + j))
+    return np.array(verts, float), np.array(tris, np.int32)
+
+
+SPHERE_V, SPHERE_T = _sphere()
+_rng = np.random.default_rng(3)
+_sc = SPHERE_V[SPHERE_T].mean(1)
+SKULL_HAIR = (_sc[:, 1] > -0.05) | ((_sc[:, 2] < -0.1) & (_sc[:, 1] > -0.6))
+_vh = (SPHERE_V[:, 1] > -0.05) | ((SPHERE_V[:, 2] < -0.1) & (SPHERE_V[:, 1] > -0.6))
+SKULL_BUMPS = 1 + _vh * _rng.uniform(0.0, 0.08, len(SPHERE_V))  # lumpy hair
+
+
+# ====================================================================== background
+
+_BG_CACHE = {}
+
+
+def background(h, w, th):
+    key = (h, w, th["bg1"], th["bg2"])
+    if key in _BG_CACHE:
+        return _BG_CACHE[key]
+    t = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+    bg = np.array(th["bg1"], np.float32) * (1 - t) + np.array(th["bg2"], np.float32) * t
+    bg = np.repeat(bg, w, axis=1)
+    rng = np.random.default_rng(7)
+    glow = np.zeros((h, w), np.float32)
+    for _ in range(22):
+        cv2.circle(glow, (int(rng.uniform(0, w)), int(rng.uniform(0, h * 0.8))),
+                   int(rng.uniform(0.02, 0.07) * w), float(rng.uniform(0.15, 0.4)), -1, AA)
+    glow = cv2.GaussianBlur(glow, (0, 0), w * 0.01)[..., None]
+    bg = bg + (255 - bg) * glow * 0.3
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    v = 1 - 0.55 * (((xx / w - 0.5) ** 2) + ((yy / h - 0.5) ** 2))
+    bg = (bg * v[..., None]).clip(0, 255)
+    _BG_CACHE[key] = bg
+    return bg
+
+
+# ====================================================================== the 3D avatar
+
+class Avatar:
+    def __init__(self, ss=2):
+        self.ss = ss
+        self.filters = {}
+        self.shown = None  # pose landmark visibility with hysteresis
+        self.auto = {}
+
+    def reset(self, ss=None):
+        self.filters.clear()
+        self.shown = None
+        if ss is not None:
+            self.ss = ss
+
+    def smooth(self, key, pts, t, **kw):
+        f = self.filters.get(key)
+        if f is None:
+            f = self.filters[key] = OneEuro(**kw)
+        return f(pts, t)
+
+    # ---------------------------------------------------------- real colors
+    @staticmethod
+    def _sample(frame, pt, r):
+        h, w = frame.shape[:2]
+        x, y, r = int(pt[0]), int(pt[1]), max(2, int(r))
+        patch = frame[max(y - r, 0):min(y + r, h), max(x - r, 0):min(x + r, w)]
+        if patch.size == 0:
+            return None
+        return np.median(patch.reshape(-1, 3), axis=0)
+
+    @staticmethod
+    def _cartoonize(bgr, sat=1.25, vmin=35, vmax=245):
+        hsv = cv2.cvtColor(np.uint8([[np.clip(bgr, 0, 255)]]), cv2.COLOR_BGR2HSV)[0, 0].astype(float)
+        hsv[1] = min(255, hsv[1] * sat)
+        hsv[2] = min(vmax, max(vmin, hsv[2]))
+        return np.array(cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0], float)
+
+    def _update_color(self, key, bgr, **kw):
+        if bgr is None:
+            return
+        c = self._cartoonize(bgr, **kw)
+        prev = self.auto.get(key)
+        self.auto[key] = c if prev is None else prev + 0.15 * (c - prev)
+
+    def update_colors(self, frame, F2, P2, shown):
+        if F2 is not None:
+            c = F2[FACE_OVAL].mean(0)
+            fw = np.linalg.norm(F2[454] - F2[234])
+            skins = [s for s in (self._sample(frame, F2[i], fw * 0.03) for i in SKIN_SPOTS) if s is not None]
+            if skins:  # skip the brightest spots (lighting highlights)
+                skins = np.array(sorted(skins, key=lambda v: v.sum())[:max(1, len(skins) * 2 // 3)])
+                self._update_color("skin", skins.mean(0) * 0.92, sat=1.1, vmin=50)
+            self._update_color("hair", self._sample(frame, F2[10] + (F2[10] - c) * 0.32, fw * 0.05), vmin=30)
+        if P2 is not None and shown[L_SH] and shown[R_SH]:
+            sw = np.linalg.norm(P2[L_SH] - P2[R_SH])
+            mid = (P2[L_SH] + P2[R_SH]) / 2
+            down = np.array([0, 1.0])
+            if shown[L_HIP] and shown[R_HIP]:
+                hip = (P2[L_HIP] + P2[R_HIP]) / 2
+                down = unit(hip - mid)
+                self._update_color("pants", self._sample(frame, hip + down * sw * 0.25, sw * 0.08))
+            self._update_color("shirt", self._sample(frame, mid + down * sw * 0.4 + (P2[L_SH] - mid) * 0.4,
+                                                     sw * 0.08))
+
+    def colors(self, th):
+        col = dict(th)
+        if th.get("auto"):
+            for k, v in self.auto.items():
+                col[k] = tuple(int(x) for x in v)
+            col["lips"] = shade(mix(col["skin"], (90, 80, 200), 0.45), 0.88)
+        return col
+
+    # ---------------------------------------------------------- tracking -> 3D points
+    def build(self, frame, pr, fr, hr, t):
+        """Turns MediaPipe results into smoothed 3D points (image-aligned pixels;
+        z = depth, bigger = farther from the camera)."""
+        h, w = frame.shape[:2]
+        out = types.SimpleNamespace(P=None, F=None, hands={}, shown=None, F2=None, P2=None)
+
+        if pr.pose_landmarks:
+            lms = pr.pose_landmarks[0]
+            P = np.array([[l.x * w, l.y * h, l.z * w] for l in lms])
+            vis = np.array([l.visibility if l.visibility is not None else 1.0 for l in lms])
+            if getattr(pr, "pose_world_landmarks", None):
+                # Metric depth from the world landmarks, scaled to pixels.
+                Wl = np.array([[l.x, l.y, l.z] for l in pr.pose_world_landmarks[0]])
+                m = np.linalg.norm(Wl[L_SH, :2] - Wl[R_SH, :2])
+                px = np.linalg.norm(P[L_SH, :2] - P[R_SH, :2])
+                k = px / m if m > 0.05 else w
+                P[:, 2] = Wl[:, 2] * k
+            # Visibility with hysteresis: no flicker for half-hidden parts.
+            if self.shown is None:
+                self.shown = vis > 0.5
+            else:
+                self.shown = np.where(self.shown, vis > 0.3, vis > 0.6)
+            out.P = self.smooth("pose", P, t)
+            out.shown = self.shown.copy()
+            # Keep depth sane relative to the shoulders.
+            sw = np.linalg.norm(out.P[L_SH, :2] - out.P[R_SH, :2]) + 1
+            zc = (out.P[L_SH, 2] + out.P[R_SH, 2]) / 2
+            out.P[:, 2] = zc + np.clip(out.P[:, 2] - zc, -1.6 * sw, 1.6 * sw)
+            out.P2 = out.P[:, :2]
+        else:
+            self.filters.pop("pose", None)
+            self.shown = None
+
+        if fr.face_landmarks:
+            F = np.array([[l.x * w, l.y * h, l.z * w] for l in fr.face_landmarks[0]])
+            if out.P is not None and out.shown[NOSE]:
+                F[:, 2] += out.P[NOSE, 2] - F[4, 2]
+            out.F = self.smooth("face", F, t, min_cutoff=1.6, beta=0.08)
+            out.F2 = out.F[:, :2]
+        else:
+            self.filters.pop("face", None)
+
+        seen = set()
+        for i, lms in enumerate(hr.hand_landmarks):
+            k = hr.handedness[i][0].category_name if hr.handedness else str(i)
+            if k in seen:
+                k += str(i)
+            seen.add(k)
+            H = np.array([[l.x * w, l.y * h, l.z * w] for l in lms])
+            # Attach the hand's depth to the matching pose wrist.
+            zoff = None
+            if out.P is not None:
+                best = None
+                for wr in (L_WR, R_WR):
+                    d = np.linalg.norm(out.P[wr, :2] - H[0, :2])
+                    if best is None or d < best[0]:
+                        best = (d, wr)
+                sw = np.linalg.norm(out.P[L_SH, :2] - out.P[R_SH, :2])
+                if best[0] < max(sw, 40) * 0.8:
+                    zoff = out.P[best[1], 2]
+            if zoff is None and out.F is not None:
+                # A hand overlapping the face in a close-up is in front of it.
+                fx0, fy0 = out.F[:, :2].min(0)
+                fx1, fy1 = out.F[:, :2].max(0)
+                over = (fx0 < H[:, 0].mean() < fx1) and (fy0 < H[:, 1].mean() < fy1)
+                fwid = fx1 - fx0
+                zoff = out.F[4, 2] - (fwid * 0.4 if over else -fwid * 0.2)
+            H[:, 2] += zoff if zoff is not None else 0.0
+            out.hands[k] = self.smooth("hand" + k, H, t, min_cutoff=1.6, beta=0.1)
+        for k in [k for k in self.filters if k.startswith("hand") and k[4:] not in seen]:
+            self.filters.pop(k)
+        return out
+
+    # ---------------------------------------------------------- one frame
+    def render(self, frame, pr, fr, hr, th, view, t=0.0):
+        h, w = frame.shape[:2]
+        S = self.ss
+        B = self.build(frame, pr, fr, hr, t)
+        if th.get("auto"):
+            self.update_colors(frame, B.F2, B.P2, B.shown if B.shown is not None else np.zeros(33, bool))
+        col = self.colors(th)
+        bw = 1.8 * S
+
+        # Body frame (real, or invented under the face for close-ups).
+        P, shown = B.P, B.shown
+        body = None
+        if P is not None and shown[L_SH] and shown[R_SH]:
+            body = (P[L_SH], P[R_SH], P, shown)
+        elif B.F is not None:
+            F = B.F
+            fw = np.linalg.norm(F[454] - F[234])
+            xh = unit(F[263] - F[33])
+            dn = unit(F[152] - F[10])
+            base = F[152] + dn * fw * 0.55 + np.array([0, 0, fw * 0.5])
+            P = np.zeros((33, 3))
+            shown = np.zeros(33, bool)
+            P[L_SH], P[R_SH] = base + xh * fw * 1.1, base - xh * fw * 1.1
+            shown[[L_SH, R_SH]] = True
+            body = (P[L_SH], P[R_SH], P, shown)
+
+        # Pivot for rotating: chest, or the face.
+        if body is not None:
+            pivot = (body[0] + body[1]) / 2
+        elif B.F is not None:
+            pivot = B.F[FACE_OVAL].mean(0)
+        elif B.hands:
+            pivot = next(iter(B.hands.values()))[0]
+        else:
+            pivot = np.array([w / 2, h / 2, 0.0])
+        proj = Projector(view.matrix(), pivot.copy(), w, S)
+
+        items = []  # (depth, draw function) - drawn far to near
+        ground = None
+        if body is not None:
+            ground = self.body_items(items, proj, body, col, bw, B.F is not None or shown[NOSE])
+        if B.F is not None:
+            self.head_items(items, proj, B.F, body, col, bw)
+        elif body is not None and shown[NOSE]:
+            self.simple_head_items(items, proj, P, col, bw)
+        for k, H in B.hands.items():
+            self.hand_items(items, proj, H, col, bw)
+
+        layer = np.zeros((h * S, w * S, 3), np.uint8)
+        for _, fn in sorted(items, key=lambda it: -it[0]):
+            fn(layer)
+
+        bg = draw_floor(background(h, w, th), proj, B, body, w, h)
+        out = composite(bg, layer, ground, proj, S)
+        if not items:
+            msg = "Step into view!"
+            size = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 1.2, 3)[0]
+            cv2.putText(out, msg, ((w - size[0]) // 2, h // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.2, (255, 255, 255), 3, AA)
+        return out
+
+    # ---------------------------------------------------------- body
+    def body_items(self, items, proj, body, col, bw, has_head):
+        ls, rs, P, shown = body
+        line, skin, shirt, pants = col["line"], col["skin"], col["shirt"], col["pants"]
+        sw = max(20.0, float(np.linalg.norm(ls[:2] - rs[:2])), float(np.linalg.norm(ls - rs)) * 0.8)
+        xb = unit(ls - rs)
+        hips_real = bool(shown[L_HIP] and shown[R_HIP])
+        if hips_real:
+            lh, rh = P[L_HIP], P[R_HIP]
+        else:  # e.g. sitting at a desk: guess where the hips are
+            dn = np.array([-xb[1], xb[0], 0.0])
+            if dn[1] < 0:
+                dn = -dn
+            lh = ls + dn * sw * 1.5 - xb * sw * 0.12
+            rh = rs + dn * sw * 1.5 + xb * sw * 0.12
+        mid_sh, mid_hip = (ls + rs) / 2, (lh + rh) / 2
+        ub = unit(mid_hip - mid_sh)
+        zb = unit(np.cross(xb, ub))
+        if zb[2] > 0:
+            zb = -zb  # facing the camera
+        L = np.linalg.norm(mid_hip - mid_sh)
+        ar = sw * 0.11
+
+        # --- torso: a 3D shirt/pants shape lofted through rings
+        rings = [(-0.07, 0.30, 0.15, shirt), (0.07, 0.56, 0.24, shirt), (0.42, 0.50, 0.27, shirt),
+                 (0.72, 0.43, 0.25, shirt), (0.79, 0.44, 0.25, shade(pants, 0.6)), (1.0, 0.47, 0.26, pants)]
+        N = 14
+        ang = np.linspace(0, 2 * np.pi, N, endpoint=False)
+        verts, cols, tris = [], [], []
+        for t, wd, dp, _ in rings:
+            c = mid_sh + ub * L * t
+            verts += list(c + np.outer(np.cos(ang), xb) * wd * sw + np.outer(np.sin(ang), zb) * dp * sw)
+        top = len(verts)
+        verts.append(mid_sh + ub * L * rings[0][0])
+        bot = len(verts)
+        verts.append(mid_sh + ub * L * rings[-1][0])
+        for r in range(len(rings) - 1):
+            for j in range(N):
+                a, b = r * N + j, r * N + (j + 1) % N
+                tris += [(a, a + N, b), (b, a + N, b + N)]
+                cols += [rings[r + 1][3]] * 2
+        for j in range(N):
+            tris.append((top, j, (j + 1) % N))
+            cols.append(shirt)
+            base = (len(rings) - 1) * N
+            tris.append((bot, base + (j + 1) % N, base + j))
+            cols.append(pants)
+        Vw = np.array(verts)
+        tris = np.array(tris, np.int32)
+        cols = np.array(cols, np.float32)
+        center = (mid_sh + mid_hip) / 2
+
+        def torso(img):
+            V, XY, _ = proj(Vw)
+            ref = proj.view(center)
+            outline_hull(img, XY, line, bw)
+            draw_mesh(img, V, XY, tris, cols, ref)
+        items.append((proj.view(center)[2], torso))
+
+        # --- legs
+        feet = []
+        for hip, kn, an, ft in ((lh, L_KN, L_AN, L_FT), (rh, R_KN, R_AN, R_FT)):
+            if not (hips_real and shown[kn]):
+                continue
+            pts = [hip, P[kn]] + ([P[an]] if shown[an] else [])
+            toe = None
+            if shown[an]:
+                toe = P[ft] if shown[ft] else P[an] + np.array([0, sw * 0.2, -sw * 0.1])
+                toe = toe + (toe - P[an]) * 0.25
+                feet += [P[an], toe]
+
+            def leg(img, pts=pts, toe=toe):
+                V, XY, s = proj(np.array(pts))
+                parts = [limb_part(XY[0], XY[1], sw * 0.17 * s[0], sw * 0.14 * s[1], pants)]
+                if len(pts) > 2:
+                    parts.append(limb_part(XY[1], XY[2], sw * 0.14 * s[1], sw * 0.105 * s[2], pants))
+                render_parts(img, parts, line, bw, LIGHT2 * sw * 0.05 * s[0])
+                if toe is not None:
+                    Vt, XYt, st = proj(np.array([pts[2], toe]))
+                    shoe = capsule(XYt[0], XYt[1], sw * 0.11 * st[0], sw * 0.085 * st[1])
+                    render_parts(img, [(shoe, col["shoes"], None)], line, bw, LIGHT2 * sw * 0.03 * st[0])
+            items.append((proj.view(np.mean(pts, 0))[2], leg))
+
+        # --- arms (upper arm + forearm + sleeve, with a simple mitten if no hand is tracked)
+        for sh, el, wr in ((ls, L_EL, L_WR), (rs, R_EL, R_WR)):
+            if not shown[el]:
+                continue
+            pts = [sh, P[el]] + ([P[wr]] if shown[wr] else [])
+
+            def arm(img, pts=pts):
+                V, XY, s = proj(np.array(pts))
+                parts = [limb_part(XY[0], XY[1], ar * s[0], ar * 0.85 * s[1], skin)]
+                if len(pts) > 2:
+                    parts.append(limb_part(XY[1], XY[2], ar * 0.85 * s[1], ar * 0.68 * s[2], skin))
+                render_parts(img, parts, line, bw, LIGHT2 * ar * 0.35 * s[0])
+                sl = lerp(XY[0], XY[1], 0.55)
+                render_parts(img, [limb_part(XY[0], sl, ar * 1.06 * s[0], ar * 0.98 * s[1], shirt)],
+                             line, bw, LIGHT2 * ar * 0.35 * s[0])
+            # Arms get a small nudge forward so they sit on top of the torso at the shoulder.
+            items.append((proj.view(np.mean(pts, 0))[2] - sw * 0.15, arm))
+
+        if len(feet) >= 4:
+            f = np.array(feet)
+            return (f.mean(0), np.ptp(f[:, 0]) / 2 + sw * 0.45, sw * 0.35)
+        return None
+
+    # ---------------------------------------------------------- head
+    def head_items(self, items, proj, F, body, col, bw):
+        line, skin, hair = col["line"], col["skin"], col["hair"]
+        c = F[FACE_OVAL].mean(0)
+        fw = np.linalg.norm(F[454] - F[234])
+        fh = np.linalg.norm(F[152] - F[10])
+        xh = unit(F[263] - F[33])
+        yh = F[10] - F[152]
+        yh = unit(yh - xh * (yh @ xh))
+        zh = unit(np.cross(xh, yh))
+        if zh[2] > 0:
+            zh = -zh
+        skull_c = c - zh * fw * 0.40 + yh * fh * 0.18
+        Rh = np.stack([xh, yh, zh], 1)  # local -> world
+        radii = np.array([fw * 0.57, fh * 0.64, fw * 0.66])
+        skull_V = skull_c + (SPHERE_V * SKULL_BUMPS[:, None] * radii) @ Rh.T
+        skull_cols = np.where(SKULL_HAIR[:, None], np.array(hair, np.float32), np.array(skin, np.float32))
+        face_cols = np.empty((len(FACE_TRIS), 3), np.float32)
+        lab_col = {0: skin, 1: shade(col["lips"], 0.8), 2: col["lips"], 3: shade(hair, 0.8), 5: hair}
+        for k, v in lab_col.items():
+            face_cols[FACE_LABELS == k] = v
+        neck_top = c - yh * fh * 0.25 - zh * fw * 0.35
+        neck_bot = (body[0] + body[1]) / 2 if body is not None else neck_top - yh * fh * 0.6
+        sw = np.linalg.norm(body[0] - body[1]) if body is not None else fw * 2.2
+
+        def head(img):
+            # Neck.
+            Vn, XYn, sn = proj(np.array([neck_bot, neck_top]))
+            render_parts(img, [limb_part(XYn[0], XYn[1], sw * 0.13 * sn[0], sw * 0.12 * sn[1], skin)],
+                         line, bw, LIGHT2 * sw * 0.04 * sn[0])
+            Vs, XYs, _ = proj(skull_V)
+            Vf, XYf, sf = proj(F)
+            ref = proj.view(skull_c)
+            outline_hull(img, np.vstack([XYs, XYf[FACE_OVAL]]), line, bw)
+            draw_mesh(img, Vs, XYs, SPHERE_T, skull_cols, ref)
+            fwd = proj.R @ zh  # where the face points, in view space
+            facing = fwd[2] < -0.12
+
+            # Ears (little 3D discs on the sides of the head).
+            for side in (234, 454):
+                out = unit(F[side] - c)
+                if (proj.R @ out)[2] > 0.35:
+                    continue  # on the far side
+                a = unit(-zh * 0.6 + out * 0.8)
+                ec = F[side] + a * fw * 0.05 - zh * fw * 0.06
+                tt = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+                ring = ec + np.outer(np.sin(tt), yh) * fh * 0.13 + np.outer(np.cos(tt), a) * fw * 0.09
+                _, XYe, _ = proj(ring)
+                render_parts(img, [(XYe, skin, None)], line, bw * 0.8, LIGHT2 * fw * 0.01 * self.ss)
+                cv2.fillPoly(img, [i32(lerp(XYe.mean(0), XYe, 0.5))], shade(skin, 0.75), AA)
+
+            if facing:
+                # Eyeballs sit behind the eye holes of the mesh.
+                for e in EYES:
+                    poly = XYf[e]
+                    ec2 = poly.mean(0)
+                    cv2.fillPoly(img, [i32(lerp(ec2, poly, 1.15))], (245, 242, 242), AA)
+                    ii = min(IRISES, key=lambda k: np.linalg.norm(XYf[k] - ec2))
+                    ic, ir = XYf[ii], np.linalg.norm(XYf[ii + 1] - XYf[ii]) * 1.05
+
+                    def iris(t, o, ic=ic, ir=ir):
+                        q = ic - o
+                        cv2.circle(t, ip(q), max(1, int(ir)), shade(col["eye"], 0.7), -1, AA)
+                        cv2.circle(t, ip(q + np.array([0, ir * 0.12])), max(1, int(ir * 0.8)), col["eye"], -1, AA)
+                        cv2.circle(t, ip(q), max(1, int(ir * 0.45)), (20, 15, 15), -1, AA)
+                        cv2.circle(t, ip(q + LIGHT2 * ir * 0.45), max(1, int(ir * 0.25)), (255, 255, 255), -1, AA)
+                    clipped(img, lerp(ec2, poly, 1.15), iris)
+                # Inside of the mouth: dark, with teeth and tongue.
+                inner = XYf[LIPS_INNER]
+                mw = np.linalg.norm(XYf[61] - XYf[291])
+                gap = np.linalg.norm(XYf[13] - XYf[14])
+                cv2.fillPoly(img, [i32(inner)], (50, 30, 90), AA)
+                if gap > mw * 0.06:
+                    dn2 = unit(XYf[152] - XYf[10])
+
+                    def mouth(t, o):
+                        top = inner[:11] - o
+                        teeth = np.vstack([top, (top + dn2 * max(gap * 0.38, mw * 0.06))[::-1]])
+                        cv2.fillPoly(t, [i32(teeth)], (240, 242, 245), AA)
+                        cv2.ellipse(t, ip(XYf[14] - o - dn2 * gap * 0.15),
+                                    (max(1, int(mw * 0.28)), max(1, int(gap * 0.4))), 0, 0, 360,
+                                    (120, 110, 225), -1, AA)
+                    clipped(img, inner, mouth)
+
+            # The face itself: your real face shape as a toon-shaded 3D mesh.
+            draw_mesh(img, Vf, XYf, FACE_TRIS, face_cols, ref)
+
+            if facing:
+                for e in EYES:
+                    up9 = XYf[e[:9]]
+                    ew = np.linalg.norm(up9[0] - up9[8])
+                    ec2 = XYf[e].mean(0)
+                    cv2.polylines(img, [i32(lerp(ec2, up9, 1.1))], False, line, max(2, int(ew * 0.1)), AA)
+                    upv = unit(XYf[10] - XYf[152])
+                    for k in range(3):
+                        p = lerp(ec2, up9[k], 1.1)
+                        d = unit(unit(p - ec2) * 0.6 + upv * 0.8)
+                        cv2.line(img, ip(p), ip(p + d * ew * (0.28 - 0.06 * k)), line, max(1, int(ew * 0.06)), AA)
+                for i in CHEEKS:
+                    soft_dot(img, XYf[i], fw * 0.08 * sf[i], (130, 120, 245), 0.3)
+                cv2.polylines(img, [i32(XYf[LIPS_INNER[:11]])], False, shade(col["lips"], 0.45),
+                              max(1, int(bw * 0.7)), AA)
+
+        items.append((proj.view(c)[2] + fw * 0.15, head))
+
+    def simple_head_items(self, items, proj, P, col, bw):
+        """Head from the body tracker only (face too small / turned away)."""
+        sw = np.linalg.norm(P[L_SH] - P[R_SH])
+        r = max(20.0, sw * 0.36)
+        xh = unit(P[L_EYE] - P[R_EYE]) if np.linalg.norm(P[L_EYE] - P[R_EYE]) > 1 else np.array([1.0, 0, 0])
+        yh = np.array([0, -1.0, 0])
+        yh = unit(yh - xh * (yh @ xh))
+        zh = unit(np.cross(xh, yh))
+        if zh[2] > 0:
+            zh = -zh
+        c = P[NOSE] - zh * r * 0.6
+        Rh = np.stack([xh, yh, zh], 1)
+        V0 = c + (SPHERE_V * SKULL_BUMPS[:, None] * np.array([r, r * 1.1, r])) @ Rh.T
+        cols = np.where(SKULL_HAIR[:, None] & (SPHERE_V[SPHERE_T].mean(1)[:, 1:2] > 0.3),
+                        np.array(col["hair"], np.float32), np.array(col["skin"], np.float32))
+        mid = (P[L_SH] + P[R_SH]) / 2
+
+        def head(img):
+            Vn, XYn, sn = proj(np.array([mid, c]))
+            render_parts(img, [limb_part(XYn[0], XYn[1], sw * 0.13 * sn[0], sw * 0.12 * sn[1], col["skin"])],
+                         col["line"], bw, LIGHT2 * sw * 0.04 * sn[0])
+            V, XY, _ = proj(V0)
+            outline_hull(img, XY, col["line"], bw)
+            draw_mesh(img, V, XY, SPHERE_T, cols, proj.view(c))
+            if (proj.R @ zh)[2] < -0.2:
+                for e in (L_EYE, R_EYE):
+                    _, XYe, se = proj(P[e][None])
+                    cv2.circle(img, ip(XYe[0]), max(2, int(r * 0.1 * se[0])), col["line"], -1, AA)
+        items.append((proj.view(c)[2], head))
+
+    # ---------------------------------------------------------- hands
+    def hand_items(self, items, proj, H, col, bw):
+        skin, line = col["skin"], col["line"]
+        s3 = np.linalg.norm(H[9] - H[0])
+        fr = max(2.0, s3 * 0.11)
+        palm_ids = [0, 1, 2, 5, 9, 13, 17]
+
+        side = unit(H[17] - H[5]) * s3 * 0.28
+        palm_pts = np.vstack([H[palm_ids], H[0] + side, H[0] - side * 0.6])  # give the wrist some width
+
+        def palm(img):
+            V, XY, s = proj(palm_pts)
+            hull = cv2.convexHull(i32(XY).reshape(-1, 1, 2)).reshape(-1, 2).astype(float)
+            render_parts(img, [(hull, skin, None)], line, bw, LIGHT2 * fr * 0.35 * s.mean())
+        items.append((proj.view(H[palm_ids].mean(0))[2], palm))
+
+        for chain in FINGERS:
+            def finger(img, chain=chain):
+                V, XY, s = proj(H[chain])
+                r = fr * (1.15 if chain[0] == 1 else 1.0)
+                parts = [limb_part(XY[k], XY[k + 1], r * (1 - 0.08 * k) * s[k], r * (0.92 - 0.08 * k) * s[k + 1],
+                                   skin) for k in range(len(chain) - 1)]
+                render_parts(img, parts, line, bw, LIGHT2 * fr * 0.35 * s[0])
+                d = unit(XY[-1] - XY[-2])
+                cv2.ellipse(img, ip(XY[-1] - d * fr * 0.15 * s[-1]),
+                            (max(1, int(fr * 0.45 * s[-1])), max(1, int(fr * 0.4 * s[-1]))),
+                            math.degrees(math.atan2(d[1], d[0])), 0, 360, tint(skin, 0.45), -1, AA)
+            items.append((proj.view(H[chain].mean(0))[2] - fr * 0.3, finger))
+
+
+# ====================================================================== floor, shadows, output
+
+def draw_floor(bg, proj, B, body, w, h):
+    """A 3D floor grid under you: it turns with the view."""
+    out = bg.copy()
+    S = proj.ss
+    floor_y = h * 0.97
+    if body is not None:
+        P, shown = body[2], body[3]
+        feet = [P[i, 1] for i in (L_AN, R_AN, L_FT, R_FT) if shown[i]]
+        if feet:
+            floor_y = max(feet) + 8
+    cx, cz = proj.pivot[0], proj.pivot[2]
+    step = w / 8
+    xs = cx + np.arange(-14, 15) * step
+    zs = cz + np.arange(-6, 20) * step
+    lines = [np.array([[x, floor_y, zs[0]], [x, floor_y, zs[-1]]]) for x in xs] + \
+            [np.array([[xs[0], floor_y, z], [xs[-1], floor_y, z]]) for z in zs]
+    overlay = np.zeros((h, w), np.float32)
+    for L3 in lines:
+        pts = np.linspace(L3[0], L3[1], 12)
+        V = proj.view(pts)
+        if (V[:, 2] < -proj.f * 0.7).any():
+            continue
+        XY, _ = proj.screen(V)
+        cv2.polylines(overlay, [i32(XY / S)], False, 1.0, 1, AA)
+    out += (255 - out) * overlay[..., None] * 0.18
+    return out
+
+
+def composite(bg, layer, ground, proj, S):
+    """Shrink the big drawing (smooth edges), add shadows, put it on the background."""
+    h, w = bg.shape[:2]
+    _, a_full = cv2.threshold(cv2.cvtColor(layer, cv2.COLOR_BGR2GRAY), 0, 255, cv2.THRESH_BINARY)
+    colr = cv2.resize(layer, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    a = cv2.resize(a_full, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+    out = bg
+    if ground is not None:
+        (gc, rx, rz) = ground
+        tt = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+        ring = gc + np.stack([np.cos(tt) * rx, np.zeros_like(tt) + 6, np.sin(tt) * rz], 1)
+        XY, _ = proj.screen(proj.view(ring))
+        g = np.zeros((h, w), np.float32)
+        cv2.fillPoly(g, [i32(XY / S)], 1.0, AA)
+        g = cv2.GaussianBlur(g, (0, 0), max(2.0, rz / 3))
+        out = out * (1 - 0.45 * g)[..., None]
+    sh = cv2.GaussianBlur(a, (0, 0), max(3, w / 110))
+    sh = cv2.warpAffine(sh, np.float32([[1, 0, w * 0.012], [0, 1, h * 0.018]]), (w, h))
+    out = out * (1 - 0.3 * sh)[..., None]
+    out = out * (1 - a[..., None]) + colr
+    return out.clip(0, 255).astype(np.uint8)
+
+
+def draw_dots(frame, pr, fr, hr):
+    h, w = frame.shape[:2]
+    for lm in (fr.face_landmarks[0][::3] if fr.face_landmarks else []):
+        cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 1, (0, 255, 255), -1)
+    for lm in (pr.pose_landmarks[0] if pr.pose_landmarks else []):
+        if (lm.visibility or 0) > 0.5:
+            cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 4, (0, 255, 0), -1, AA)
+    for hand in hr.hand_landmarks:
+        for lm in hand:
+            cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 3, (255, 0, 255), -1, AA)
+
+
+HELP = ["Mouse drag: rotate    Double-click / R: reset view", "A / D: turn    W / S: tilt    Space: auto-spin",
+        "C: colors    V: view    L: tracking dots    P: save picture", "+ / -: quality    H: hide help    Q: quit"]
+
+
+def text(img, s, org, scale=0.55):
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, AA)
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, AA)
+
+
+def compose(frame, avatar, hud):
+    view = np.hstack([frame, avatar]) if hud["side"] else avatar.copy()
+    if hud.get("status"):
+        text(view, hud["status"], (10, view.shape[0] - 12))
+    if hud.get("help"):
+        for i, s in enumerate(HELP):
+            text(view, s, (10, 24 + i * 24))
+    return view
+
+
+# ====================================================================== camera
+
+NO_HANDS = types.SimpleNamespace(hand_landmarks=[], handedness=[])
+
+
+class Camera:
+    """Reads the webcam on its own thread and always hands out the NEWEST frame."""
+
+    def __init__(self, index, width=1280, height=720):
+        self.cap = None
+        backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if sys.platform == "win32" else [cv2.CAP_ANY]
+        for be in backends:
+            cap = cv2.VideoCapture(index, be)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            ok, frame = cap.read()
+            if ok:
+                self.cap, self.frame, self.count = cap, frame, 1
+                break
+            cap.release()
+        if self.cap is None:
+            sys.exit(f"Could not open camera {index}. Try --camera 1, close other apps using the "
+                     "camera, or check your camera privacy settings.")
+        self.cond = threading.Condition()
+        self.running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while self.running:
+            ok, frame = self.cap.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            with self.cond:
+                self.frame, self.count = frame, self.count + 1
+                self.cond.notify_all()
+
+    def read(self, last_count):
+        with self.cond:
+            self.cond.wait_for(lambda: self.count != last_count or not self.running, timeout=1.0)
+            return self.frame, self.count
+
+    def close(self):
+        self.running = False
+        self.cap.release()
+
+
+def splash(win, msg, size=(1280, 400)):
+    img = np.full((size[1], size[0], 3), (60, 40, 30), np.uint8)
+    ts = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)[0]
+    cv2.putText(img, msg, ((size[0] - ts[0]) // 2, size[1] // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                1.0, (255, 255, 255), 2, AA)
+    cv2.imshow(win, img)
+    cv2.waitKey(1)
+
+
+def wants_hands(pr, hr, frame_no, every):
+    """Finger tracking is the slowest model: only run it when hands are likely visible."""
+    if hr.hand_landmarks or frame_no % (5 * every) == 0:
+        return True
+    if pr.pose_landmarks:
+        for i in (L_WR, R_WR, 17, 18, 19, 20):
+            lm = pr.pose_landmarks[0][i]
+            if (lm.visibility or 0) > 0.4 and -0.05 < lm.x < 1.05 and -0.05 < lm.y < 1.05:
+                return True
+    return False
+
+
+def run_camera(args):
+    win = "Avatar Cam 3D"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win, 1600, 450)
+    splash(win, "Starting camera...")
+    t0 = time.time()
+    cam = Camera(args.camera)
+    print(f"Camera ready in {time.time() - t0:.1f}s")
+    splash(win, "Loading the tracking models (first run downloads them)...")
+    t1 = time.time()
+    trackers = Trackers(video=True)
+    auto_q = args.quality == "auto"
+    level = 0 if auto_q else ["high", "medium", "low", "potato"].index(args.quality)
+    trackers.pose(LEVELS[level]["pose"])
+    print(f"Models ready in {time.time() - t1:.1f}s")
+
+    view = View()
+    drag = {"pt": None}
+
+    def on_mouse(event, x, y, flags, _):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            drag["pt"] = (x, y)
+        elif event == cv2.EVENT_LBUTTONUP:
+            drag["pt"] = None
+        elif event == cv2.EVENT_MOUSEMOVE and drag["pt"] is not None and flags & cv2.EVENT_FLAG_LBUTTON:
+            dx, dy = x - drag["pt"][0], y - drag["pt"][1]
+            view.yaw = (view.yaw + dx * 0.5) % 360
+            view.pitch = float(np.clip(view.pitch - dy * 0.5, -80, 80))
+            drag["pt"] = (x, y)
+        elif event == cv2.EVENT_LBUTTONDBLCLK:
+            view.reset()
+    cv2.setMouseCallback(win, on_mouse)
+
+    pool = ThreadPoolExecutor(max_workers=3)  # the 3 trackers run at the same time
+    avatar = Avatar(ss=LEVELS[level]["ss"])
+    hud = dict(side=True, help=True, dots=True)
+    theme_idx = args.theme
+    t_start = time.time()
+    last_ts, fps, prev, count, frame_no = -1, 0.0, time.time(), 0, 0
+    slow_since, help_until = None, time.time() + 8
+    pending = None
+    last_pr = types.SimpleNamespace(pose_landmarks=[])
+    last_hr = NO_HANDS
+
+    while True:
+        lv = LEVELS[level]
+        frame, count = cam.read(count)
+        frame = cv2.flip(frame, 1)  # mirror
+        scale = lv["size"] / frame.shape[0]
+        if scale != 1:
+            frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+        done = None
+        if pending is not None:  # results of the previous frame
+            pframe, futs, pts_, skipped = pending
+            pr, fr = futs[0].result(), futs[1].result()
+            # Finger tracking may skip frames to save power: keep the last hands meanwhile.
+            hr = futs[2].result() if futs[2] is not None else (last_hr if skipped else NO_HANDS)
+            done = (pframe, pr, fr, hr, pts_)
+            last_pr, last_hr = pr, hr
+
+        ts = max(int((time.time() - t_start) * 1000), last_ts + 1)
+        last_ts = ts
+        img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        frame_no += 1
+        skip = frame_no % lv["hand_every"] != 0
+        futs = [pool.submit(trackers.pose(lv["pose"]).detect_for_video, img, ts),
+                pool.submit(trackers.face.detect_for_video, img, ts),
+                pool.submit(trackers.hand.detect_for_video, img, ts)
+                if not skip and wants_hands(last_pr, last_hr, frame_no, lv["hand_every"]) else None]
+        pending = (frame, futs, ts / 1000.0, skip)
+
+        if done is None:
+            continue
+        pframe, pr, fr, hr, tsec = done
+        if pframe.shape[0] != lv["size"]:
+            continue  # quality just changed
+        if view.spin:
+            view.yaw = (view.yaw + 1.5) % 360
+        th = THEMES[theme_idx % len(THEMES)]
+        out = avatar.render(pframe, pr, fr, hr, th, view, tsec)
+        if hud["dots"]:
+            draw_dots(pframe, pr, fr, hr)
+
+        now = time.time()
+        fps = 0.9 * fps + 0.1 * (1 / max(now - prev, 1e-6))
+        prev = now
+        # Auto quality: step down if too slow for 2 seconds.
+        if auto_q and now - t_start > 4 and level < len(LEVELS) - 1:
+            if fps < TARGET_FPS:
+                slow_since = slow_since or now
+                if now - slow_since > 2:
+                    level += 1
+                    avatar.reset(LEVELS[level]["ss"])
+                    slow_since = None
+                    print(f"Running slow ({fps:.0f} fps): switching to {LEVELS[level]['name']} quality")
+            else:
+                slow_since = None
+        hud["help"] = hud.get("help_forced", now < help_until)
+        hud["status"] = (f"{fps:4.1f} fps | quality: {lv['name']}{' (auto)' if auto_q else ''} | "
+                         f"theme: {th['name']} | dots: {'on' if hud['dots'] else 'off'} | H: help")
+        cv2.imshow(win, compose(pframe, out, hud))
+
+        key = cv2.waitKey(1)
+        if key != -1:
+            ch = chr(key & 0xFF).lower()
+            if ch == "q" or key & 0xFF == 27:
+                break
+            elif ch == "c":
+                theme_idx += 1
+            elif ch == "v":
+                hud["side"] = not hud["side"]
+            elif ch == "l":
+                hud["dots"] = not hud["dots"]
+            elif ch == "h":
+                hud["help_forced"] = not hud.get("help_forced", now < help_until)
+            elif ch == "p":
+                name = os.path.join(HERE, time.strftime("avatar_%Y%m%d_%H%M%S.png"))
+                cv2.imwrite(name, compose(pframe, out, hud))
+                print("Saved", name)
+            elif ch == "a":
+                view.yaw = (view.yaw - 15) % 360
+            elif ch == "d":
+                view.yaw = (view.yaw + 15) % 360
+            elif ch == "w":
+                view.pitch = max(-80, view.pitch - 10)
+            elif ch == "s":
+                view.pitch = min(80, view.pitch + 10)
+            elif ch == "r":
+                view.reset()
+            elif ch == " ":
+                view.spin = not view.spin
+            elif ch in "+=-_":
+                auto_q = False
+                level = max(0, level - 1) if ch in "+=" else min(len(LEVELS) - 1, level + 1)
+                avatar.reset(LEVELS[level]["ss"])
+                print("Quality:", LEVELS[level]["name"])
+        if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            break
+
+    pool.shutdown(wait=True)
+    trackers.close()
+    cam.close()
+    cv2.destroyAllWindows()
+
+
+def run_image(args):
+    frame = cv2.imread(args.image)
+    if frame is None:
+        sys.exit(f"Could not read image: {args.image}")
+    scale = 480 / frame.shape[0]
+    frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    trackers = Trackers(video=False)
+    img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    pr, fr, hr = trackers.pose("pose_full").detect(img), trackers.face.detect(img), trackers.hand.detect(img)
+    trackers.close()
+    th = THEMES[args.theme % len(THEMES)]
+    view = View()
+    view.yaw, view.pitch = args.yaw, args.pitch
+    avatar = Avatar(ss=2)
+    for i in range(30 if th.get("auto") else 1):  # let the color sampler settle
+        out = avatar.render(frame, pr, fr, hr, th, view, float(i))
+    draw_dots(frame, pr, fr, hr)
+    cv2.imwrite(args.out, compose(frame, out, dict(side=not args.avatar_only)))
+    print(f"Saved {args.out}  (body: {bool(pr.pose_landmarks)}, face: {bool(fr.face_landmarks)}, "
+          f"hands: {len(hr.hand_landmarks)})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Live 3D cartoon avatar from your webcam.")
+    ap.add_argument("--camera", type=int, default=0, help="webcam number (default 0)")
+    ap.add_argument("--theme", type=int, default=0, help="starting color theme (0 = your real colors)")
+    ap.add_argument("--quality", default="auto", choices=["auto", "high", "medium", "low", "potato"])
+    ap.add_argument("--image", help="make a cartoon from a photo instead of the webcam")
+    ap.add_argument("--out", default="avatar_out.png", help="output file for --image")
+    ap.add_argument("--yaw", type=float, default=0, help="--image only: turn the 3D view (degrees)")
+    ap.add_argument("--pitch", type=float, default=0, help="--image only: tilt the 3D view (degrees)")
+    ap.add_argument("--avatar-only", action="store_true", help="--image only: save just the cartoon")
+    args = ap.parse_args()
+    if args.image:
+        run_image(args)
+    else:
+        run_camera(args)
+
+
+if __name__ == "__main__":
+    main()
