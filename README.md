@@ -4,6 +4,8 @@ Turn on your webcam (or phone camera) and get a live **3D cartoon of yourself** 
 body, every finger and your face in real time. Drag with the mouse to spin
 around it.
 
+### 📱 Try it on your phone now: **https://skullx2012.github.io/3d-face/**
+
 ![Avatar Cam previews](docs/preview.png)
 
 ## Run it
@@ -39,7 +41,8 @@ browser. To put it online for free with GitHub Pages:
 
 1. In your GitHub repo, open **Settings → Pages**.
 2. Under **Build and deployment**, choose **Deploy from a branch**, then pick
-   branch **main** and folder **/docs**, and click **Save**.
+   branch **main** and click **Save**. Either folder works: `/ (root)` sends
+   you straight on to the app in `/docs`.
 3. After about a minute, the app is at
    `https://YOUR-USERNAME.github.io/YOUR-REPO-NAME/`.
 
