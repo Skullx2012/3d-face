@@ -9,3 +9,4 @@ models/
 # Pictures saved with the P key / --image
 avatar_*.png
 avatar_out.png
+live_last.png
