@@ -110,19 +110,34 @@ With `run.bat` / `run.sh`, add the options after it, for example
 - **What's in front:** everything is sorted by depth, so a hand in front of
   your face or crossed arms are drawn in the right order. Body parts that are
   hidden (behind a desk, out of frame) are left out instead of flickering.
-- **Colors:** the default theme copies your skin, hair, shirt and pants colors
-  from the camera.
+- **Hair (desktop version):** your real hair outline is measured from the
+  camera with a hair/skin/clothes segmentation model. The 3D hair is
+  reshaped to match it: volume on top, locks beside your face, hair falling
+  over your chest, and long hair hanging down your back when you spin around.
+  The status bar shows the length it measured (short, ear to chin, neck to
+  shoulder, long, very long).
+- **Colors:** the default theme copies your skin, hair and shirt colors from
+  exactly the pixels the segmentation model marks as skin, hair and clothes.
 - **Things around you (desktop version):** phones, cups, bottles, laptops,
   books, remotes, keyboards, scissors, apples, teddy bears and about 70 more
-  everyday things. Each one shows up in the 3D scene as a cartoon prop in its
-  real color, with a name tag. Phones, laptops and TVs get a glowing screen.
+  everyday things, found with the open-source
+  [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) detector (Apache-2.0)
+  running on OpenCV, so nothing extra to install. High quality uses YOLOX-S
+  (most accurate), Medium YOLOX-Tiny, Low and Potato YOLOX-Nano (fastest).
+  Each thing shows up in the 3D scene as a cartoon prop in its real color,
+  with a name tag: phones, laptops and TVs get a glowing screen, cups and
+  bottles are round, bats, knives and spoons are sticks lying the right way.
   Something you hold moves with your hand. Something in front of your body is
   drawn in front of you. Press **O** to turn this off if you want more speed.
 
 ## Speed
 
-- The trackers run in parallel. Object detection only runs every few frames
-  (things you hold follow your hand in between).
+- The trackers run in parallel. Object detection and hair measuring only run
+  every few frames (things you hold follow your hand in between, and the hair
+  shape moves with your head).
+- The first run downloads the models once (about 75 MB on High quality, less
+  on lower ones). A model for another quality level downloads in the
+  background while the app keeps running.
 - Finger tracking only runs when your hands are likely in view.
 - The camera is read on its own thread, so you always see the newest frame.
 - In `auto` quality (the default) it watches the frame rate and steps down

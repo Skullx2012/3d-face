@@ -8,8 +8,9 @@ mouse. Parts that are closer to the camera are drawn in front, so a hand in
 front of your face, or crossed arms, come out right.
 
 It also spots everyday things around you (phones, cups, bottles, laptops,
-books and about 75 more) and puts them in the 3D scene as cartoon props. A
-thing you hold moves with your hand.
+books and about 75 more, with the YOLOX detector) and puts them in the 3D
+scene as cartoon props. A thing you hold moves with your hand. And it measures
+your real hair outline (length, volume, locks) and shapes the 3D hair to it.
 
 Quick start:   python avatar_cam.py      (or double-click run.bat on Windows)
 
@@ -67,6 +68,7 @@ def load_mediapipe():
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(HERE, "models")
 _BASE = "https://storage.googleapis.com/mediapipe-models/"
+_YOLOX = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
 MODELS = {
     "pose_full": ("pose_landmarker_full.task",
                   _BASE + "pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task"),
@@ -76,16 +78,20 @@ MODELS = {
              _BASE + "face_landmarker/face_landmarker/float16/latest/face_landmarker.task"),
     "hand": ("hand_landmarker.task",
              _BASE + "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"),
-    "objects": ("efficientdet_lite0.tflite",
-                _BASE + "object_detector/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite"),
+    "segment": ("selfie_multiclass_256x256.tflite",
+                _BASE + "image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"),
+    # YOLOX object detectors (Megvii, Apache-2.0): big = most accurate, nano = fastest.
+    "yolox_s": ("yolox_s.onnx", _YOLOX + "yolox_s.onnx"),
+    "yolox_tiny": ("yolox_tiny.onnx", _YOLOX + "yolox_tiny.onnx"),
+    "yolox_nano": ("yolox_nano.onnx", _YOLOX + "yolox_nano.onnx"),
 }
 
 # Quality levels. "auto" starts at High and steps down while the frame rate is too low.
 LEVELS = [
-    dict(name="High", size=480, ss=2, pose="pose_full", hand_every=1, obj_every=3),
-    dict(name="Medium", size=480, ss=1, pose="pose_full", hand_every=1, obj_every=4),
-    dict(name="Low", size=360, ss=1, pose="pose_lite", hand_every=1, obj_every=6),
-    dict(name="Potato", size=270, ss=1, pose="pose_lite", hand_every=2, obj_every=8),
+    dict(name="High", size=480, ss=2, pose="pose_full", hand_every=1, obj="yolox_s", obj_every=3, seg_every=3),
+    dict(name="Medium", size=480, ss=1, pose="pose_full", hand_every=1, obj="yolox_tiny", obj_every=4, seg_every=4),
+    dict(name="Low", size=360, ss=1, pose="pose_lite", hand_every=1, obj="yolox_nano", obj_every=5, seg_every=6),
+    dict(name="Potato", size=270, ss=1, pose="pose_lite", hand_every=2, obj="yolox_nano", obj_every=8, seg_every=8),
 ]
 TARGET_FPS = 18
 
@@ -223,10 +229,13 @@ class Trackers:
             base_options=self._base("face"), running_mode=self.mode, num_faces=1))
         self.hand = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
             base_options=self._base("hand"), running_mode=self.mode, num_hands=2))
-        # Everyday things around you: phones, cups, bottles, laptops, books... (80 kinds).
-        self.objects = vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
-            base_options=self._base("objects"), running_mode=self.mode, max_results=8,
-            score_threshold=0.35, category_denylist=["person", "tie"]))  # you, and what you wear
+        # Which pixels are hair, skin and clothes (for your real hair shape and colors).
+        self.segment = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
+            base_options=self._base("segment"), running_mode=self.mode,
+            output_category_mask=True, output_confidence_masks=False))
+        # Everyday things around you (YOLOX, loaded per quality level).
+        self.detectors = {}
+        self._loading = set()
 
     @staticmethod
     def _base(key):
@@ -238,8 +247,27 @@ class Trackers:
                 base_options=self._base(name), running_mode=self.mode, num_poses=1))
         return self.poses[name]
 
+    def detector(self, name, wait=False):
+        """The object detector for a quality level. A new one is downloaded and
+        loaded in the background; meanwhile the one already loaded is used."""
+        if name in self.detectors:
+            return self.detectors[name]
+        if wait:
+            self.detectors[name] = YoloX(ensure_model(name))
+            return self.detectors[name]
+        if name not in self._loading:
+            self._loading.add(name)
+
+            def load():
+                try:
+                    self.detectors[name] = YoloX(ensure_model(name))
+                except BaseException as e:  # keep running with the old detector
+                    print("Could not load", name, e)
+            threading.Thread(target=load, daemon=True).start()
+        return next(iter(self.detectors.values()), None)
+
     def close(self):
-        for t in [self.face, self.hand, self.objects, *self.poses.values()]:
+        for t in [self.face, self.hand, self.segment, *self.poses.values()]:
             t.close()
 
 
@@ -419,7 +447,7 @@ class Projector:
         return V, xy, s
 
 
-def draw_mesh(img, V, XY, tris, cols, ref, cull=True):
+def draw_mesh(img, V, XY, tris, cols, ref, cull=True, outline=None):
     """Toon-shaded triangle mesh, painter-sorted. V: view-space verts, XY: screen
     verts, cols: (N,3) base color per triangle, ref: a point inside the shape."""
     A, B, C = V[tris[:, 0]], V[tris[:, 1]], V[tris[:, 2]]
@@ -439,11 +467,17 @@ def draw_mesh(img, V, XY, tris, cols, ref, cull=True):
     vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-9
     lam = (vn @ LIGHT3)[tris].mean(1)
     cols = np.asarray(cols, np.float32)
-    lit = np.where((lam > 0.72)[:, None], cols + (255 - cols) * 0.14,
-                   np.where((lam > 0.25)[:, None], cols,
-                            np.where((lam > -0.15)[:, None], cols * 0.84, cols * 0.7)))
+    # 14 soft shading steps (smooth, but still a cartoon).
+    band = np.round((1 - np.clip((lam + 0.25) / 1.15, 0, 1)) * 13)
+    g = (1.12 - 0.44 * band / 13)[:, None]
+    lit = np.where(g > 1, cols + (255 - cols) * (g - 1), cols * g)
     lit = lit.astype(np.int32).tolist()
     pts = np.round(XY[tris] * 4).astype(np.int32)  # 2 bits of sub-pixel precision
+    if outline is not None:  # a line around exactly the triangles we can see
+        line, bw = outline
+        vis = [pts[i] for i in order]
+        cv2.polylines(img, vis, True, line, max(2, int(round(bw * 2))), AA, 2)
+        cv2.fillPoly(img, vis, line, cv2.LINE_8, 2)
     for i in order:
         cv2.fillConvexPoly(img, pts[i], lit[i], cv2.LINE_8, 2)
     return order
@@ -482,6 +516,7 @@ SPHERE_V, SPHERE_T = _sphere()
 _rng = np.random.default_rng(3)
 _sc = SPHERE_V[SPHERE_T].mean(1)
 SKULL_HAIR = (_sc[:, 1] > -0.05) | ((_sc[:, 2] < -0.1) & (_sc[:, 1] > -0.6))
+SKULL_HAIR_LONG = (_sc[:, 1] > -0.05) | ((_sc[:, 2] < 0.2) & (_sc[:, 1] > -0.85))  # hair covers the back
 _vh = (SPHERE_V[:, 1] > -0.05) | ((SPHERE_V[:, 2] < -0.1) & (SPHERE_V[:, 1] > -0.6))
 SKULL_BUMPS = 1 + _vh * _rng.uniform(0.0, 0.08, len(SPHERE_V))  # lumpy hair
 
@@ -520,15 +555,70 @@ def background(h, w, th):
 NICE_NAMES = {"cell phone": "phone", "tv": "TV", "dining table": "table", "potted plant": "plant",
               "sports ball": "ball", "wine glass": "glass", "hair drier": "hair dryer", "couch": "sofa"}
 # How each kind of thing is drawn in 3D: a thin slab, a can shape, a ball, or a box.
-SLABS = {"cell phone", "remote", "book", "laptop", "keyboard", "tv", "scissors", "knife", "fork", "spoon",
-         "toothbrush", "frisbee", "skateboard", "surfboard", "snowboard", "skis", "tie", "pizza", "sandwich", "cake"}
-CANS = {"cup", "bottle", "wine glass", "vase", "bowl", "hot dog", "banana", "carrot", "baseball bat"}
-BALLS = {"sports ball", "apple", "orange", "donut", "mouse", "clock", "teddy bear"}
+SLABS = {"cell phone", "remote", "book", "laptop", "keyboard", "tv", "scissors", "frisbee", "skateboard",
+         "surfboard", "snowboard", "pizza", "sandwich", "suitcase", "microwave", "refrigerator"}
+# Long thin things lie along one diagonal of their box: drawn as a tapered stick.
+STICKS = {"baseball bat", "knife", "fork", "spoon", "toothbrush", "skis", "tennis racket", "hair drier"}
+CANS = {"cup", "bottle", "wine glass", "vase", "bowl", "cake", "hot dog", "banana", "carrot"}
+BALLS = {"sports ball", "apple", "orange", "donut", "mouse", "clock", "teddy bear", "baseball glove"}
 SCREENS = {"cell phone", "laptop", "tv"}  # these get a glowing screen on the front
 # Big furniture is easy to imagine in shadows: only show it when the detector is sure.
 SURE_ONLY = {"dining table", "bed", "couch", "chair", "bench", "toilet", "refrigerator", "oven", "sink",
              "car", "truck", "bus", "train", "airplane", "boat", "horse", "cow", "elephant", "bear", "zebra",
              "giraffe", "sheep"}
+
+
+COCO = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
+        "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+        "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+        "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard",
+        "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
+        "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+        "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
+        "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors",
+        "teddy bear", "hair drier", "toothbrush"]
+IGNORE = {"person", "tie"}  # you, and what you wear
+
+
+class YoloX:
+    """YOLOX object detector (github.com/Megvii-BaseDetection/YOLOX, Apache-2.0)
+    run with OpenCV's built-in neural network module: no extra installs."""
+
+    def __init__(self, path, size=416):
+        self.net = cv2.dnn.readNetFromONNX(path)
+        self.size = size
+        g, st = [], []
+        for stride in (8, 16, 32):
+            n = size // stride
+            yv, xv = np.mgrid[:n, :n]
+            g.append(np.stack([xv, yv], 2).reshape(-1, 2))
+            st.append(np.full((n * n, 1), stride))
+        self.grid, self.stride = np.concatenate(g).astype(np.float32), np.concatenate(st).astype(np.float32)
+
+    def detect(self, bgr, conf=0.35, nms=0.45):
+        h, w = bgr.shape[:2]
+        S = self.size
+        r = min(S / h, S / w)
+        img = np.full((S, S, 3), 114, np.uint8)  # letterbox, as YOLOX was trained
+        img[:int(h * r), :int(w * r)] = cv2.resize(bgr, (int(w * r), int(h * r)), interpolation=cv2.INTER_LINEAR)
+        self.net.setInput(cv2.dnn.blobFromImage(img, 1.0, (S, S), swapRB=False))
+        out = self.net.forward()[0]
+        xy = (out[:, :2] + self.grid) * self.stride
+        wh = np.exp(np.clip(out[:, 2:4], -10, 10)) * self.stride
+        scores = out[:, 4:5] * out[:, 5:]
+        cls = scores.argmax(1)
+        best = scores[np.arange(len(cls)), cls]
+        m = best > conf * 0.8
+        if not m.any():
+            return []
+        boxes = (np.c_[xy[m] - wh[m] / 2, wh[m]] / r).astype(np.float64)
+        keep = cv2.dnn.NMSBoxesBatched(boxes.tolist(), best[m].astype(float).tolist(), cls[m].tolist(), conf, nms)
+        res = []
+        for i in np.array(keep, int).flatten():
+            name = COCO[int(cls[m][i])]
+            if name not in IGNORE:
+                res.append((name, float(best[m][i]), boxes[i]))
+        return res
 
 
 class ObjectTracker:
@@ -541,12 +631,8 @@ class ObjectTracker:
     def reset(self):
         self.tracks = []
 
-    def update(self, result, frame, t):
-        dets = []
-        for d in (result.detections if result else []):
-            c = d.categories[0]
-            b = d.bounding_box
-            dets.append((c.category_name, c.score, np.array([b.origin_x, b.origin_y, b.width, b.height], float)))
+    def update(self, dets, frame, t):
+        """dets: [(name, score, [x, y, w, h]), ...] from YoloX.detect."""
         for tr in self.tracks:
             tr["matched"] = False
         for name, score, box in sorted(dets, key=lambda d: -d[1]):
@@ -567,9 +653,17 @@ class ObjectTracker:
                 tr = dict(name=name, score=score, box=box, hits=1, color=None, off=None, hand=None)
                 self.tracks.append(tr)
             tr.update(matched=True, seen=t, fresh=True)
-            # The thing's real color, from the middle of its box.
             x, y, w, h = tr["box"]
-            patch = frame[int(y + h * 0.3):int(y + h * 0.7), int(x + w * 0.3):int(x + w * 0.7)]
+            if name in STICKS:
+                tr["diag"] = stick_direction(frame, tr["box"])
+                d = tr["diag"]
+                tt = np.linspace(0.2, 0.8, 25)  # color from along the stick, not the grass behind it
+                xs = np.clip((x + w * (tt if d >= 0 else 1 - tt)).astype(int), 0, frame.shape[1] - 1)
+                ys = np.clip((y + h * tt).astype(int), 0, frame.shape[0] - 1)
+                patch = frame[ys, xs]
+            else:
+                # The thing's real color, from the middle of its box.
+                patch = frame[int(y + h * 0.3):int(y + h * 0.7), int(x + w * 0.3):int(x + w * 0.7)]
             if patch.size:
                 c = Avatar._cartoonize(np.median(patch.reshape(-1, 3), axis=0), 1.2, 45, 235)
                 tr["color"] = c if tr["color"] is None else tr["color"] + 0.3 * (c - tr["color"])
@@ -577,6 +671,23 @@ class ObjectTracker:
 
     def visible(self):
         return [tr for tr in self.tracks if tr["hits"] >= 2 or tr["score"] > 0.6]
+
+
+def stick_direction(frame, box):
+    """Which way a stick lies in its box: +1 = top-left to bottom-right,
+    -1 = bottom-left to top-right, 0 = flat/upright. Uses the image edges."""
+    x, y, w, h = [int(round(v)) for v in box]
+    if w > h * 3.5 or h > w * 3.5:
+        return 0
+    crop = frame[max(y, 0):y + h, max(x, 0):x + w]
+    if crop.size < 30:
+        return 1
+    e = cv2.Canny(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), 60, 160)
+    ys, xs = np.nonzero(e)
+    if len(xs) < 10:
+        return 1
+    cov = np.mean((xs - xs.mean()) * (ys - ys.mean()))
+    return 1 if cov >= 0 else -1
 
 
 def box_iou(a, b):
@@ -603,12 +714,135 @@ def _can_mesh(c, w, h, d, n=18):
     return V, np.array(T, np.int32)
 
 
+# ====================================================================== your real hair
+
+HAIR, FACE_SKIN, BODY_SKIN, CLOTHES = 1, 3, 2, 4  # classes of the selfie segmentation model
+
+
+class HairShape:
+    """Your real hair outline, measured from the hair mask every few frames.
+    It is kept in "face units" (0 = middle of the face, 1 = one face width,
+    v grows downward), so the hair moves with your head between measurements.
+    For every row it stores the left lock [L, a] and the right lock [b, R]."""
+
+    V0, V1, NB = -1.4, 6.0, 74
+
+    def __init__(self):
+        self.rows = np.linspace(self.V0, self.V1, self.NB)
+        self.reset()
+
+    def reset(self):
+        self.ext = np.full((self.NB, 4), np.nan)
+        self.pres = np.zeros((self.NB, 2))
+        self.top = self.bottom = None
+        self.area = 0.0
+        self.length = ""
+        self.seen = False
+
+    @staticmethod
+    def frame2d(F2):
+        o = F2[FACE_OVAL].mean(0)
+        xh = unit(F2[263] - F2[33])
+        yh = np.array([-xh[1], xh[0]])
+        if yh @ (F2[152] - F2[10]) < 0:
+            yh = -yh
+        return o, xh, yh, max(np.linalg.norm(F2[454] - F2[234]), 1.0)
+
+    def update(self, mask, F2, shoulders2):
+        """mask: category per pixel (frame size). F2: face landmarks in pixels."""
+        h, w = mask.shape
+        k = min(1.0, 200.0 / w)  # measure on a small copy: plenty, and fast
+        small = cv2.resize((mask == HAIR).astype(np.uint8), None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST)
+        o, xh, yh, fw = self.frame2d(F2 * k)
+        # Keep only hair connected to your head (not a brown sofa behind you).
+        n, lab, st, _ = cv2.connectedComponentsWithStats(small, connectivity=8)
+        x0, y0 = (F2[:, :2].min(0) * k) - fw * 0.9
+        x1, y1 = (F2[:, :2].max(0) * k) + fw * 0.9
+        keep = np.zeros(n, bool)
+        for i in range(1, n):
+            bx, by, bw_, bh, area = st[i]
+            if area > fw * fw * 0.01 and bx < x1 and bx + bw_ > x0 and by < y1 and by + bh > y0:
+                keep[i] = True
+        ys, xs = np.nonzero(keep[lab])
+        self.area = 0.9 * self.area + 0.1 * (len(xs) / (fw * fw))
+        sh_v = None
+        if shoulders2 is not None:
+            sh_v = (shoulders2.mean(0) * k - o) @ yh / fw
+        chin_v = (F2[152] * k - o) @ yh / fw
+        if len(xs) < 4:
+            self.pres *= 0.6
+            self._describe(chin_v, sh_v, False)
+            return
+        pts = np.stack([xs, ys], 1) - o
+        u, v = pts @ xh / fw, pts @ yh / fw
+        idx = np.clip(((v - self.V0) / (self.V1 - self.V0) * (self.NB - 1)).round().astype(int), 0, self.NB - 1)
+        new = np.full((self.NB, 4), np.nan)
+        got = np.zeros((self.NB, 2))
+        for side, m in ((0, u < 0), (1, u >= 0)):
+            if not m.any():
+                continue
+            cnt = np.bincount(idx[m], minlength=self.NB)
+            lo = np.full(self.NB, np.inf)
+            hi = np.full(self.NB, -np.inf)
+            np.minimum.at(lo, idx[m], u[m])
+            np.maximum.at(hi, idx[m], u[m])
+            ok = cnt >= 2
+            got[ok, side] = 1
+            new[ok, side * 2] = lo[ok]
+            new[ok, side * 2 + 1] = hi[ok]
+        old = self.ext
+        both = ~np.isnan(old) & ~np.isnan(new)
+        self.ext = np.where(both, old * 0.45 + new * 0.55, np.where(np.isnan(new), old, new))
+        self.pres = self.pres * 0.5 + got * 0.5
+        top = v.min()
+        self.top = top if self.top is None else self.top * 0.6 + top * 0.4
+        bottom_px = ys.max() >= small.shape[0] - 2  # hair runs out of the picture
+        self._describe(chin_v, sh_v, bottom_px)
+        self.seen = True
+
+    def _describe(self, chin_v, sh_v, cut_off):
+        rows = self.rows[(self.pres > 0.5).any(1)]
+        if self.area < 0.12 or not len(rows):
+            self.length, self.bottom = "very short / bald", None
+            return
+        b = rows.max()
+        self.bottom = b if self.bottom is None else self.bottom * 0.6 + b * 0.4
+        b = self.bottom
+        sh = sh_v if sh_v is not None else chin_v + 0.9
+        if b < chin_v - 0.45:
+            self.length = "short"
+        elif b < chin_v + 0.15:
+            self.length = "ear to chin length"
+        elif b < sh + 0.15:
+            self.length = "neck to shoulder length"
+        elif b < sh + 1.4:
+            self.length = "long (past the shoulders)"
+        else:
+            self.length = "very long"
+        if cut_off and b > sh:
+            self.length += ", goes out of view"
+
+    def side(self, i, row_ok):
+        """Rows (indices) of one side's lock: a single run going down from the eyes."""
+        run = []
+        for r in row_ok:
+            if self.pres[r, i] > 0.5 and not np.isnan(self.ext[r, i * 2]):
+                if run and r - run[-1] > 2:
+                    break
+                run.append(r)
+            elif run and r - run[-1] > 2:
+                break
+        return run
+
+
 class Avatar:
     def __init__(self, ss=2):
         self.ss = ss
         self.filters = {}
         self.shown = None  # pose landmark visibility with hysteresis
         self.auto = {}
+        self.seg_has = set()
+        self.hair = HairShape()
 
     def reset(self, ss=None):
         self.filters.clear()
@@ -647,7 +881,7 @@ class Avatar:
         self.auto[key] = c if prev is None else prev + 0.15 * (c - prev)
 
     def update_colors(self, frame, F2, P2, shown):
-        if F2 is not None:
+        if F2 is not None and not {"skin", "hair"} <= self.seg_has:
             c = F2[FACE_OVAL].mean(0)
             fw = np.linalg.norm(F2[454] - F2[234])
             skins = [s for s in (self._sample(frame, F2[i], fw * 0.03) for i in SKIN_SPOTS) if s is not None]
@@ -663,8 +897,23 @@ class Avatar:
                 hip = (P2[L_HIP] + P2[R_HIP]) / 2
                 down = unit(hip - mid)
                 self._update_color("pants", self._sample(frame, hip + down * sw * 0.25, sw * 0.08))
-            self._update_color("shirt", self._sample(frame, mid + down * sw * 0.4 + (P2[L_SH] - mid) * 0.4,
-                                                     sw * 0.08))
+            if "shirt" not in self.seg_has:
+                self._update_color("shirt", self._sample(frame, mid + down * sw * 0.4 + (P2[L_SH] - mid) * 0.4,
+                                                         sw * 0.08))
+
+    def seg_colors(self, frame, mask):
+        """Exact colors: the median of every pixel the model marked as hair, face
+        skin or clothes (the edges are skipped)."""
+        for key, cls, kw in (("hair", HAIR, dict(vmin=30)), ("skin", FACE_SKIN, dict(sat=1.1, vmin=50)),
+                             ("shirt", CLOTHES, {})):
+            m = cv2.erode((mask == cls).astype(np.uint8), np.ones((5, 5), np.uint8))
+            px = frame[m > 0]
+            if len(px) > 60:
+                if key == "skin":  # skip shiny spots
+                    lum = px.sum(1)
+                    px = px[lum <= np.percentile(lum, 70)]
+                self._update_color(key, np.median(px, axis=0), **kw)
+                self.seg_has.add(key)
 
     def colors(self, th):
         col = dict(th)
@@ -859,6 +1108,9 @@ class Avatar:
         tr["fresh"] = False
 
         name = tr["name"]
+        if name in STICKS:
+            self.stick_items(items, proj, tr, c, w, h, held, col, bw)
+            return
         color = tr["color"] if tr["color"] is not None else np.array([150, 150, 160], float)
         if name in SLABS:
             V, T = _box_mesh(c, w, h, max(3.0, min(w, h) * 0.12))
@@ -889,6 +1141,29 @@ class Avatar:
                     glare[2] = XYq[0] + (XYq[3] - XYq[0]) * 0.6
                     cv2.fillConvexPoly(img, i32(glare), (210, 150, 90), AA)
             self._labels.append((XY, label))
+        items.append((proj.view(c)[2], draw))
+
+    def stick_items(self, items, proj, tr, c, w, h, held, col, bw):
+        d = tr.get("diag", 1)
+        if d == 0:
+            half = np.array([w / 2, 0, 0]) if w > h else np.array([0, h / 2, 0])
+        else:
+            half = np.array([w / 2 * d, h / 2, 0])
+        a, b = c - half, c + half
+        if held is not None and np.linalg.norm(held[2][:2] - b[:2]) < np.linalg.norm(held[2][:2] - a[:2]):
+            a, b = b, a  # the handle is the end in your hand
+        L = np.linalg.norm(b[:2] - a[:2])
+        thick = tr["name"] == "baseball bat"
+        r1, r2 = L * (0.025 if thick else 0.03), L * (0.06 if thick else 0.03)
+        color = tuple(int(v) for v in (tr["color"] if tr["color"] is not None else (150, 150, 160)))
+        label = f"{NICE_NAMES.get(tr['name'], tr['name'])} {int(round(tr['score'] * 100))}%"
+
+        def draw(img):
+            _, XY, s = proj(np.array([a, b]))
+            render_parts(img, [limb_part(XY[0], XY[1], max(2, r1 * s[0]), max(2, r2 * s[1]), color)],
+                         col["line"], bw, LIGHT2 * r2 * 0.3 * s[1])
+            pad = np.array([[0, -r2 * s[1] * 1.2]])
+            self._labels.append((np.vstack([XY, XY + pad]), label))
         items.append((proj.view(c)[2], draw))
 
     def draw_label(self, img, XY, label):
@@ -928,7 +1203,8 @@ class Avatar:
         ar = sw * 0.11
 
         # --- torso: a 3D shirt/pants shape lofted through rings
-        rings = [(-0.07, 0.30, 0.15, shirt), (0.07, 0.56, 0.24, shirt), (0.42, 0.50, 0.27, shirt),
+        rings = [(-0.13, 0.2, 0.13, shirt), (-0.07, 0.4, 0.19, shirt), (0.02, 0.53, 0.23, shirt),
+                 (0.12, 0.56, 0.25, shirt), (0.42, 0.50, 0.27, shirt),
                  (0.72, 0.43, 0.25, shirt), (0.79, 0.44, 0.25, shade(pants, 0.6)), (1.0, 0.47, 0.26, pants)]
         N = 14
         ang = np.linspace(0, 2 * np.pi, N, endpoint=False)
@@ -959,8 +1235,7 @@ class Avatar:
         def torso(img):
             V, XY, _ = proj(Vw)
             ref = proj.view(center)
-            outline_hull(img, XY, line, bw)
-            draw_mesh(img, V, XY, tris, cols, ref)
+            draw_mesh(img, V, XY, tris, cols, ref, outline=(line, bw))
         items.append((proj.view(center)[2], torso))
 
         # --- legs
@@ -991,7 +1266,8 @@ class Avatar:
         for sh, el, wr in ((ls, L_EL, L_WR), (rs, R_EL, R_WR)):
             if not shown[el]:
                 continue
-            pts = [sh, P[el]] + ([P[wr]] if shown[wr] else [])
+            sh2 = sh + ub * ar * 0.55  # the arm hangs from just under the top of the shoulder
+            pts = [sh2, P[el]] + ([P[wr]] if shown[wr] else [])
 
             def arm(img, pts=pts):
                 V, XY, s = proj(np.array(pts))
@@ -1000,7 +1276,7 @@ class Avatar:
                     parts.append(limb_part(XY[1], XY[2], ar * 0.85 * s[1], ar * 0.68 * s[2], skin))
                 render_parts(img, parts, line, bw, LIGHT2 * ar * 0.35 * s[0])
                 sl = lerp(XY[0], XY[1], 0.55)
-                render_parts(img, [limb_part(XY[0], sl, ar * 1.06 * s[0], ar * 0.98 * s[1], shirt)],
+                render_parts(img, [limb_part(XY[0], sl, ar * 1.08 * s[0], ar * 1.0 * s[1], shirt)],
                              line, bw, LIGHT2 * ar * 0.35 * s[0])
             # Arms get a small nudge forward so they sit on top of the torso at the shoulder.
             items.append((proj.view(np.mean(pts, 0))[2] - sw * 0.15, arm))
@@ -1025,20 +1301,33 @@ class Avatar:
         skull_c = c - zh * fw * 0.40 + yh * fh * 0.18
         Rh = np.stack([xh, yh, zh], 1)  # local -> world
         radii = np.array([fw * 0.57, fh * 0.64, fw * 0.66])
-        skull_V = skull_c + (SPHERE_V * SKULL_BUMPS[:, None] * radii) @ Rh.T
-        skull_cols = np.where(SKULL_HAIR[:, None], np.array(hair, np.float32), np.array(skin, np.float32))
+        hs = self.hair
+        bald = hs.length.startswith("very short")
+        o2, xh2, yh2, fw2 = HairShape.frame2d(F[:, :2])
+        if hs.seen and not bald:  # your real hair shape
+            skull_V = self.shape_cap(skull_c, radii, Rh, yh, o2, xh2, yh2, fw2)
+            self.hair_items(items, proj, F, body, col, bw, c, fw, o2, xh2, yh2, fw2)
+        else:
+            skull_V = skull_c + (SPHERE_V * SKULL_BUMPS[:, None] * radii) @ Rh.T
+        long_hair = hs.seen and hs.bottom is not None and \
+            hs.bottom > (F[152, :2] - o2) @ yh2 / fw2 - 0.1
+        hair_tri = (SKULL_HAIR_LONG if long_hair else SKULL_HAIR) & ~bald
+        skull_cols = np.where(hair_tri[:, None], np.array(hair, np.float32), np.array(skin, np.float32))
         face_cols = np.empty((len(FACE_TRIS), 3), np.float32)
-        lab_col = {0: skin, 1: shade(col["lips"], 0.8), 2: col["lips"], 3: shade(hair, 0.8), 5: hair}
+        lab_col = {0: skin, 1: shade(col["lips"], 0.8), 2: col["lips"], 3: shade(hair, 0.8),
+                   5: skin if bald else hair}
         for k, v in lab_col.items():
             face_cols[FACE_LABELS == k] = v
         neck_top = c - yh * fh * 0.25 - zh * fw * 0.35
-        neck_bot = (body[0] + body[1]) / 2 if body is not None else neck_top - yh * fh * 0.6
+        neck_bot = ((body[0] + body[1]) / 2 + yh * np.linalg.norm(body[0] - body[1]) * 0.06
+                    if body is not None else neck_top - yh * fh * 0.6)
         sw = np.linalg.norm(body[0] - body[1]) if body is not None else fw * 2.2
 
         def head(img):
             # Neck.
             Vn, XYn, sn = proj(np.array([neck_bot, neck_top]))
-            render_parts(img, [limb_part(XYn[0], XYn[1], sw * 0.13 * sn[0], sw * 0.12 * sn[1], skin)],
+            nr = max(sw * 0.14, fw * 0.38)
+            render_parts(img, [limb_part(XYn[0], XYn[1], nr * sn[0], nr * 0.92 * sn[1], skin)],
                          line, bw, LIGHT2 * sw * 0.04 * sn[0])
             Vs, XYs, _ = proj(skull_V)
             Vf, XYf, sf = proj(F)
@@ -1114,6 +1403,134 @@ class Avatar:
                               max(1, int(bw * 0.7)), AA)
 
         items.append((proj.view(c)[2] + fw * 0.15, head))
+
+    def shape_cap(self, skull_c, radii, Rh, yh, o2, xh2, yh2, fw2):
+        """The hair on your head, stretched ring by ring to your real hair outline."""
+        hs = self.hair
+        loc = SPHERE_V * SKULL_BUMPS[:, None]
+        nlat, nlon = 10, 18
+        u_sc = (skull_c[:2] - o2) @ xh2 / fw2
+        ks = []
+        for i in range(1, nlat):
+            th = math.pi * i / nlat
+            ids = 1 + (i - 1) * nlon + np.arange(nlon)
+            if math.cos(th) < -0.05:
+                break  # only the top half: below that the hair hangs down (see hair_items)
+            ctr = skull_c + yh * math.cos(th) * radii[1]
+            r = int(np.clip(round(((ctr[:2] - o2) @ yh2 / fw2 - hs.V0) / (hs.V1 - hs.V0) * (hs.NB - 1)), 0, hs.NB - 1))
+            ring_r = max(radii[0] * math.sin(th), 1e-6)
+            for side, sel, col_i, sign in ((0, loc[ids, 0] < 0, 0, -1), (1, loc[ids, 0] >= 0, 3, 1)):
+                if hs.pres[r, side] < 0.5 or np.isnan(hs.ext[r, col_i]):
+                    continue
+                k = float(np.clip((hs.ext[r, col_i] - u_sc) * sign * fw2 / ring_r, 0.95, 1.9))
+                loc[ids[sel], 0] *= k
+                ks.append(k)
+        if ks:  # big hair is big all round
+            loc[_vh & (loc[:, 2] < 0.3), 2] *= float(np.clip(1 + (np.mean(ks) - 1) * 0.6, 1, 1.5))
+        if hs.top is not None:
+            v_top = ((skull_c + yh * radii[1])[:2] - o2) @ yh2 / fw2
+            extra = (v_top - hs.top) * fw2
+            if extra > 0:
+                loc[_vh & (loc[:, 1] > 0), 1] *= min(1.5, 1 + extra / radii[1])
+        return skull_c + (loc * radii) @ Rh.T
+
+    def hair_items(self, items, proj, F, body, col, bw, c, fw, o2, xh2, yh2, fw2):
+        """Locks of hair beside your face (and over your chest if they reach it),
+        and long hair hanging down your back, all from your real hair outline."""
+        hs = self.hair
+        hair, line = np.array(col["hair"], float), col["line"]
+        v_eye = ((F[33, :2] + F[263, :2]) / 2 - o2) @ yh2 / fw2
+        v_chin = (F[152, :2] - o2) @ yh2 / fw2
+        if body is not None:
+            ls, rs = body[0], body[1]
+            sw = np.linalg.norm(ls[:2] - rs[:2])
+            zc = (ls[2] + rs[2]) / 2
+            sh_v = ((ls[:2] + rs[:2]) / 2 - o2) @ yh2 / fw2
+            tx0, tx1 = min(ls[0], rs[0]), max(ls[0], rs[0])
+        else:
+            sw, zc, sh_v = fw * 2.2, c[2] + fw * 0.6, v_chin + 0.9
+            tx0 = tx1 = None
+        z_face = c[2]
+        span = max(sh_v - v_chin - 0.1, 0.2)
+
+        def P3(u, v, z):
+            p = o2 + xh2 * u * fw2 + yh2 * v * fw2
+            return np.array([p[0], p[1], z])
+
+        v_start = max(v_eye - 0.55, (hs.top if hs.top is not None else v_eye) + 0.3)
+        rows_ok = [r for r in range(hs.NB) if hs.rows[r] >= v_start]
+        lit, dark = tuple(int(x) for x in hair), shade(hair, 0.72)
+
+        # Locks in front.
+        for side in (0, 1):
+            run = hs.side(side, rows_ok)
+            if len(run) < 2:
+                continue
+            outer = hs.ext[run, 0 if side == 0 else 3]
+            inner = hs.ext[run, 1 if side == 0 else 2]
+            vs = hs.rows[run]
+            o_pts, i_pts = [], []
+            for uo, ui, v in zip(outer, inner, vs):
+                t = float(np.clip((v - v_chin - 0.1) / span, 0, 1))
+                xmid = (o2 + xh2 * (uo + ui) / 2 * fw2)[0]
+                inside = tx0 is None or tx0 - sw * 0.05 < xmid < tx1 + sw * 0.05
+                z = z_face + ((zc - sw * 0.3 if inside else zc) - z_face) * t
+                o_pts.append(P3(uo, v, z))
+                i_pts.append(P3(ui, v, z))
+            tip = (o_pts[-1] + i_pts[-1]) / 2 + np.array([0, (vs[1] - vs[0]) * fw2 * 1.5, 0])
+            poly = np.array(o_pts + [tip] + i_pts[::-1])
+
+            def lock(img, poly=poly, n=len(o_pts)):
+                _, XY, _ = proj(poly)  # no line along the top: it grows out of the hair on the head
+                cv2.polylines(img, [i32(XY)], False, line, max(2, int(round(bw * 2))), AA)
+                cv2.fillPoly(img, [i32(XY)], lit, AA)
+                o, inn = XY[:n], XY[n + 1:][::-1]
+                for f, cc, th in ((0.3, dark, 0.6), (0.62, dark, 0.6), (0.48, tint(lit, 0.25), 0.5)):
+                    cv2.polylines(img, [i32(lerp(o, inn, f)[: max(2, int(n * (0.5 if th == 0.5 else 0.95)))])],
+                                  False, cc, max(1, int(round(bw * th))), AA)
+            items.append((proj.view(poly).min(0)[2] - fw * 0.05, lock))
+
+        # Long hair down your back: a curved sheet behind your head and body.
+        run = []
+        for r in rows_ok:
+            if (hs.pres[r] > 0.5).any():
+                if run and r - run[-1] > 2:
+                    break
+                run.append(r)
+            elif run and r - run[-1] > 2:
+                break
+        if len(run) < 2:
+            return
+        ncol = 9
+        V = []
+        for r in run:
+            e, pr_ = hs.ext[r], hs.pres[r] > 0.5
+            L = e[0] if pr_[0] else e[2]
+            R = e[3] if pr_[1] else e[1]
+            if np.isnan(L) or np.isnan(R):
+                L, R = (np.nanmin(e), np.nanmax(e)) if not np.isnan(e).all() else (-0.5, 0.5)
+            v = hs.rows[r]
+            t = float(np.clip((v - v_chin) / span, 0, 1))
+            depth = fw * 1.05 + ((zc + sw * 0.34) - (z_face + fw * 1.05)) * t  # just outside the skull
+            for j in range(ncol):
+                q = j / (ncol - 1)
+                d = math.sqrt(max(0.0, 1 - (2 * q - 1) ** 2))
+                V.append(P3(L + q * (R - L), v, z_face + fw * 0.1 + d * max(depth, fw * 0.5)))
+        V = np.array(V)
+        T = []
+        for i in range(len(run) - 1):
+            for j in range(ncol - 1):
+                a, b = i * ncol + j, i * ncol + j + 1
+                T += [(a, a + ncol, b), (b, a + ncol, b + ncol)]
+        T = np.array(T, np.int32)
+        rim = np.r_[np.arange(0, len(V), ncol), np.arange(len(V) - ncol, len(V)),
+                    np.arange(ncol - 1, len(V), ncol)[::-1]]
+
+        def back(img):
+            Vv, XY, _ = proj(V)
+            cv2.polylines(img, [i32(XY[rim])], True, line, max(2, int(round(bw * 2))), AA)
+            draw_mesh(img, Vv, XY, T, np.repeat([hair * 0.9], len(T), 0), proj.view(c), cull=False)
+        items.append((proj.view(V.mean(0))[2], back))
 
     def simple_head_items(self, items, proj, P, col, bw):
         """Head from the body tracker only (face too small / turned away)."""
@@ -1351,6 +1768,7 @@ def run_camera(args):
     auto_q = args.quality == "auto"
     level = 0 if auto_q else ["high", "medium", "low", "potato"].index(args.quality)
     trackers.pose(LEVELS[level]["pose"])
+    trackers.detector(LEVELS[level]["obj"], wait=True)
     print(f"Models ready in {time.time() - t1:.1f}s")
 
     view = View()
@@ -1370,7 +1788,7 @@ def run_camera(args):
             view.reset()
     cv2.setMouseCallback(win, on_mouse)
 
-    pool = ThreadPoolExecutor(max_workers=4)  # the trackers run at the same time
+    pool = ThreadPoolExecutor(max_workers=5)  # the trackers run at the same time
     things = ObjectTracker()
     avatar = Avatar(ss=LEVELS[level]["ss"])
     hud = dict(side=True, help=True, dots=True, objects=True)
@@ -1398,6 +1816,9 @@ def run_camera(args):
                 things.update(futs[3].result(), pframe, pts_)
             elif not hud["objects"]:
                 things.reset()
+            if futs[4] is not None:
+                seg = futs[4].result().category_mask.numpy_view().reshape(pframe.shape[:2]).copy()
+                apply_segmentation(avatar, pframe, seg, fr, pr)
             # Finger tracking may skip frames to save power: keep the last hands meanwhile.
             hr = futs[2].result() if futs[2] is not None else (last_hr if skipped else NO_HANDS)
             done = (pframe, pr, fr, hr, pts_)
@@ -1408,12 +1829,15 @@ def run_camera(args):
         img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         frame_no += 1
         skip = frame_no % lv["hand_every"] != 0
+        det = trackers.detector(lv["obj"])
         futs = [pool.submit(trackers.pose(lv["pose"]).detect_for_video, img, ts),
                 pool.submit(trackers.face.detect_for_video, img, ts),
                 pool.submit(trackers.hand.detect_for_video, img, ts)
                 if not skip and wants_hands(last_pr, last_hr, frame_no, lv["hand_every"]) else None,
-                pool.submit(trackers.objects.detect_for_video, img, ts)
-                if hud["objects"] and frame_no % lv["obj_every"] == 0 else None]
+                pool.submit(det.detect, frame)
+                if hud["objects"] and det is not None and frame_no % lv["obj_every"] == 0 else None,
+                pool.submit(trackers.segment.segment_for_video, img, ts)
+                if frame_no % lv["seg_every"] == 0 else None]
         pending = (frame, futs, ts / 1000.0, skip)
 
         if done is None:
@@ -1448,7 +1872,7 @@ def run_camera(args):
         hud["status"] = (f"{fps:4.1f} fps | quality: {lv['name']}{' (auto)' if auto_q else ''} | "
                          f"theme: {th['name']} | dots: {'on' if hud['dots'] else 'off'} | "
                          f"objects: {', '.join(NICE_NAMES.get(o['name'], o['name']) for o in objs) or '-'}"
-                         f"{'' if hud['objects'] else ' (off)'} | H: help")
+                         f"{'' if hud['objects'] else ' (off)'} | hair: {avatar.hair.length or '-'} | H: help")
         cv2.imshow(win, compose(pframe, out, hud))
 
         key = cv2.waitKey(1)
@@ -1498,6 +1922,20 @@ def run_camera(args):
     cv2.destroyAllWindows()
 
 
+def apply_segmentation(avatar, frame, mask, fr, pr):
+    """Hair shape and exact colors from the hair / skin / clothes mask."""
+    h, w = frame.shape[:2]
+    avatar.seg_colors(frame, mask)
+    if fr.face_landmarks:
+        F2 = np.array([[l.x * w, l.y * h] for l in fr.face_landmarks[0]])
+        sh = None
+        if pr.pose_landmarks:
+            P = pr.pose_landmarks[0]
+            if min(P[L_SH].visibility or 0, P[R_SH].visibility or 0) > 0.5:
+                sh = np.array([[P[L_SH].x * w, P[L_SH].y * h], [P[R_SH].x * w, P[R_SH].y * h]])
+        avatar.hair.update(mask, F2, sh)
+
+
 def run_image(args):
     frame = cv2.imread(args.image)
     if frame is None:
@@ -1507,22 +1945,25 @@ def run_image(args):
     trackers = Trackers(video=False)
     img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     pr, fr, hr = trackers.pose("pose_full").detect(img), trackers.face.detect(img), trackers.hand.detect(img)
+    seg = trackers.segment.segment(img).category_mask.numpy_view().reshape(frame.shape[:2]).copy()
     things = ObjectTracker()
-    things.update(trackers.objects.detect(img), frame, 0.0)
+    things.update(trackers.detector("yolox_s", wait=True).detect(frame), frame, 0.0)
     objs = [o for o in things.tracks if o["score"] > 0.35]
     trackers.close()
     th = THEMES[args.theme % len(THEMES)]
     view = View()
     view.yaw, view.pitch = args.yaw, args.pitch
     avatar = Avatar(ss=2)
-    for i in range(30 if th.get("auto") else 1):  # let the color sampler settle
+    for i in range(30):  # let the colors and the hair shape settle
+        apply_segmentation(avatar, frame, seg, fr, pr)
         for o in objs:
             o["fresh"] = True
         out = avatar.render(frame, pr, fr, hr, th, view, float(i), objs)
     draw_dots(frame, pr, fr, hr, objs)
     cv2.imwrite(args.out, compose(frame, out, dict(side=not args.avatar_only)))
     print(f"Saved {args.out}  (body: {bool(pr.pose_landmarks)}, face: {bool(fr.face_landmarks)}, "
-          f"hands: {len(hr.hand_landmarks)}, things: {[o['name'] for o in objs]})")
+          f"hands: {len(hr.hand_landmarks)}, things: {[o['name'] for o in objs]}, "
+          f"hair: {avatar.hair.length or '-'})")
 
 
 def main():
