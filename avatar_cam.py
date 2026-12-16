@@ -7,6 +7,10 @@ cartoon model from them every frame, and lets you spin around it with the
 mouse. Parts that are closer to the camera are drawn in front, so a hand in
 front of your face, or crossed arms, come out right.
 
+It also spots everyday things around you (phones, cups, bottles, laptops,
+books and about 75 more) and puts them in the 3D scene as cartoon props. A
+thing you hold moves with your hand.
+
 Quick start:   python avatar_cam.py      (or double-click run.bat on Windows)
 
 Controls (click the window first):
@@ -15,6 +19,7 @@ Controls (click the window first):
     R            reset view                 Space         auto-spin
     C            change color theme         V             side-by-side / avatar only
     L            tracking dots on/off       P             save a picture
+    O            object detection on/off
     + / -        quality up / down          H             help
     Q / Esc      quit
 
@@ -71,14 +76,16 @@ MODELS = {
              _BASE + "face_landmarker/face_landmarker/float16/latest/face_landmarker.task"),
     "hand": ("hand_landmarker.task",
              _BASE + "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"),
+    "objects": ("efficientdet_lite0.tflite",
+                _BASE + "object_detector/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite"),
 }
 
 # Quality levels. "auto" starts at High and steps down while the frame rate is too low.
 LEVELS = [
-    dict(name="High", size=480, ss=2, pose="pose_full", hand_every=1),
-    dict(name="Medium", size=480, ss=1, pose="pose_full", hand_every=1),
-    dict(name="Low", size=360, ss=1, pose="pose_lite", hand_every=1),
-    dict(name="Potato", size=270, ss=1, pose="pose_lite", hand_every=2),
+    dict(name="High", size=480, ss=2, pose="pose_full", hand_every=1, obj_every=3),
+    dict(name="Medium", size=480, ss=1, pose="pose_full", hand_every=1, obj_every=4),
+    dict(name="Low", size=360, ss=1, pose="pose_lite", hand_every=1, obj_every=6),
+    dict(name="Potato", size=270, ss=1, pose="pose_lite", hand_every=2, obj_every=8),
 ]
 TARGET_FPS = 18
 
@@ -216,6 +223,10 @@ class Trackers:
             base_options=self._base("face"), running_mode=self.mode, num_faces=1))
         self.hand = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
             base_options=self._base("hand"), running_mode=self.mode, num_hands=2))
+        # Everyday things around you: phones, cups, bottles, laptops, books... (80 kinds).
+        self.objects = vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
+            base_options=self._base("objects"), running_mode=self.mode, max_results=8,
+            score_threshold=0.35, category_denylist=["person", "tie"]))  # you, and what you wear
 
     @staticmethod
     def _base(key):
@@ -228,7 +239,7 @@ class Trackers:
         return self.poses[name]
 
     def close(self):
-        for t in [self.face, self.hand, *self.poses.values()]:
+        for t in [self.face, self.hand, self.objects, *self.poses.values()]:
             t.close()
 
 
@@ -503,6 +514,95 @@ def background(h, w, th):
 
 # ====================================================================== the 3D avatar
 
+# ====================================================================== objects around you
+
+# Shorter names for the label tags.
+NICE_NAMES = {"cell phone": "phone", "tv": "TV", "dining table": "table", "potted plant": "plant",
+              "sports ball": "ball", "wine glass": "glass", "hair drier": "hair dryer", "couch": "sofa"}
+# How each kind of thing is drawn in 3D: a thin slab, a can shape, a ball, or a box.
+SLABS = {"cell phone", "remote", "book", "laptop", "keyboard", "tv", "scissors", "knife", "fork", "spoon",
+         "toothbrush", "frisbee", "skateboard", "surfboard", "snowboard", "skis", "tie", "pizza", "sandwich", "cake"}
+CANS = {"cup", "bottle", "wine glass", "vase", "bowl", "hot dog", "banana", "carrot", "baseball bat"}
+BALLS = {"sports ball", "apple", "orange", "donut", "mouse", "clock", "teddy bear"}
+SCREENS = {"cell phone", "laptop", "tv"}  # these get a glowing screen on the front
+# Big furniture is easy to imagine in shadows: only show it when the detector is sure.
+SURE_ONLY = {"dining table", "bed", "couch", "chair", "bench", "toilet", "refrigerator", "oven", "sink",
+             "car", "truck", "bus", "train", "airplane", "boat", "horse", "cow", "elephant", "bear", "zebra",
+             "giraffe", "sheep"}
+
+
+class ObjectTracker:
+    """Keeps each detected thing steady between detections (the detector runs
+    every few frames) and hides one-frame false alarms."""
+
+    def __init__(self):
+        self.tracks = []
+
+    def reset(self):
+        self.tracks = []
+
+    def update(self, result, frame, t):
+        dets = []
+        for d in (result.detections if result else []):
+            c = d.categories[0]
+            b = d.bounding_box
+            dets.append((c.category_name, c.score, np.array([b.origin_x, b.origin_y, b.width, b.height], float)))
+        for tr in self.tracks:
+            tr["matched"] = False
+        for name, score, box in sorted(dets, key=lambda d: -d[1]):
+            if name in SURE_ONLY and score < 0.55:
+                continue
+            best = None
+            for tr in self.tracks:
+                if tr["name"] == name and not tr["matched"]:
+                    iou = box_iou(tr["box"], box)
+                    if iou > 0.1 and (best is None or iou > best[0]):
+                        best = (iou, tr)
+            if best:
+                tr = best[1]
+                tr["box"] = tr["box"] * 0.35 + box * 0.65
+                tr["score"] = tr["score"] * 0.5 + score * 0.5
+                tr["hits"] += 1
+            else:
+                tr = dict(name=name, score=score, box=box, hits=1, color=None, off=None, hand=None)
+                self.tracks.append(tr)
+            tr.update(matched=True, seen=t, fresh=True)
+            # The thing's real color, from the middle of its box.
+            x, y, w, h = tr["box"]
+            patch = frame[int(y + h * 0.3):int(y + h * 0.7), int(x + w * 0.3):int(x + w * 0.7)]
+            if patch.size:
+                c = Avatar._cartoonize(np.median(patch.reshape(-1, 3), axis=0), 1.2, 45, 235)
+                tr["color"] = c if tr["color"] is None else tr["color"] + 0.3 * (c - tr["color"])
+        self.tracks = [tr for tr in self.tracks if t - tr["seen"] < 0.8]
+
+    def visible(self):
+        return [tr for tr in self.tracks if tr["hits"] >= 2 or tr["score"] > 0.6]
+
+
+def box_iou(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[0] + a[2], b[0] + b[2]), min(a[1] + a[3], b[1] + b[3])
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    return inter / (a[2] * a[3] + b[2] * b[3] - inter + 1e-9)
+
+
+def _box_mesh(c, w, h, d):
+    o = np.array([[x, y, z] for z in (-1, 1) for y in (-1, 1) for x in (-1, 1)], float) * [w / 2, h / 2, d / 2]
+    q = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    return c + o, np.array([t for a, b, cc, dd in q for t in ((a, b, cc), (a, cc, dd))], np.int32)
+
+
+def _can_mesh(c, w, h, d, n=18):
+    tt = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    ring = np.stack([np.cos(tt) * w / 2, np.zeros(n), np.sin(tt) * d / 2], 1)
+    V = np.vstack([ring + [0, -h / 2, 0], ring + [0, h / 2, 0], [[0, -h / 2, 0], [0, h / 2, 0]]]) + c
+    T = []
+    for j in range(n):
+        k = (j + 1) % n
+        T += [(j, k, n + k), (j, n + k, n + j), (2 * n, k, j), (2 * n + 1, n + j, n + k)]
+    return V, np.array(T, np.int32)
+
+
 class Avatar:
     def __init__(self, ss=2):
         self.ss = ss
@@ -649,7 +749,7 @@ class Avatar:
         return out
 
     # ---------------------------------------------------------- one frame
-    def render(self, frame, pr, fr, hr, th, view, t=0.0):
+    def render(self, frame, pr, fr, hr, th, view, t=0.0, objs=()):
         h, w = frame.shape[:2]
         S = self.ss
         B = self.build(frame, pr, fr, hr, t)
@@ -696,10 +796,15 @@ class Avatar:
             self.simple_head_items(items, proj, P, col, bw)
         for k, H in B.hands.items():
             self.hand_items(items, proj, H, col, bw)
+        for tr in objs:
+            self.object_items(items, proj, tr, B, body, col, bw)
 
         layer = np.zeros((h * S, w * S, 3), np.uint8)
+        self._labels = []
         for _, fn in sorted(items, key=lambda it: -it[0]):
             fn(layer)
+        for XY, label in self._labels:
+            self.draw_label(layer, XY, label)
 
         bg = draw_floor(background(h, w, th), proj, B, body, w, h)
         out = composite(bg, layer, ground, proj, S)
@@ -709,6 +814,95 @@ class Avatar:
             cv2.putText(out, msg, ((w - size[0]) // 2, h // 2), cv2.FONT_HERSHEY_SIMPLEX,
                         1.2, (255, 255, 255), 3, AA)
         return out
+
+    # ---------------------------------------------------------- things around you
+    def object_items(self, items, proj, tr, B, body, col, bw):
+        x, y, w, h = tr["box"]
+        c = np.array([x + w / 2, y + h / 2, 0.0])
+        # Size of you, and how far away you are, to place the thing in 3D.
+        if body is not None:
+            sw = np.linalg.norm(body[0][:2] - body[1][:2])
+            zc = (body[0][2] + body[1][2]) / 2
+        elif B.F is not None:
+            sw = np.linalg.norm(B.F[454] - B.F[234]) * 2.2
+            zc = B.F[4, 2] + sw * 0.25
+        else:
+            sw, zc = max(w, h) * 2, 0.0
+        # Held in a hand? Then it moves with that hand, even between detections.
+        held = None
+        for k, H in B.hands.items():
+            palm = H[[0, 5, 9, 13, 17]].mean(0)
+            mx, my = w * 0.25 + 10, h * 0.25 + 10
+            if x - mx < palm[0] < x + w + mx and y - my < palm[1] < y + h + my:
+                d = np.linalg.norm(palm[:2] - c[:2])
+                if held is None or d < held[0]:
+                    held = (d, k, palm)
+        if held:
+            _, k, palm = held
+            if tr["fresh"] or tr["hand"] != k or tr["off"] is None:
+                tr["off"], tr["hand"] = c[:2] - palm[:2], k
+            c[:2] = palm[:2] + tr["off"]
+            c[2] = palm[2] - min(w, h) * 0.1
+        else:
+            tr["hand"] = None
+            # It can only be seen over you if it is in front of you.
+            over = False
+            if B.F is not None:
+                (fx0, fy0), (fx1, fy1) = B.F[:, :2].min(0), B.F[:, :2].max(0)
+                over = fx0 < c[0] < fx1 and fy0 < c[1] < fy1
+            if body is not None and not over:
+                P, shown = body[2], body[3]
+                ids = [i for i in (L_SH, R_SH, L_HIP, R_HIP, L_EL, R_EL) if shown[i]]
+                pts = P[ids, :2]
+                over = (pts[:, 0].min() < c[0] < pts[:, 0].max()) and c[1] > pts[:, 1].min()
+            c[2] = zc - sw * 0.55 if over else zc + sw * 0.05
+        tr["fresh"] = False
+
+        name = tr["name"]
+        color = tr["color"] if tr["color"] is not None else np.array([150, 150, 160], float)
+        if name in SLABS:
+            V, T = _box_mesh(c, w, h, max(3.0, min(w, h) * 0.12))
+        elif name in CANS:
+            V, T = _can_mesh(c, w, h, w * 0.9)
+        elif name in BALLS:
+            r = (w + h) / 4
+            V, T = SPHERE_V * [w / 2, h / 2, r] + c, SPHERE_T
+        else:
+            V, T = _box_mesh(c, w, h, min(w, h) * 0.6)
+        line = col["line"]
+        label = f"{NICE_NAMES.get(name, name)} {int(round(tr['score'] * 100))}%"
+
+        def draw(img):
+            Vv, XY, s = proj(V)
+            outline_hull(img, XY, line, bw)
+            draw_mesh(img, Vv, XY, T, np.repeat([color], len(T), 0), proj.view(c))
+            if name in SCREENS:  # a glowing screen on the side facing the camera
+                f = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], float) * [w * 0.42, h * 0.42]
+                d = max(3.0, min(w, h) * 0.12) / 2 + 0.5
+                quad = np.c_[f + c[:2], np.full(4, c[2] - d)]
+                Vq, XYq, _ = proj(quad)
+                n = np.cross(Vq[1] - Vq[0], Vq[3] - Vq[0])
+                if n[2] > 0:  # facing us
+                    cv2.fillConvexPoly(img, i32(XYq), (150, 80, 30), AA)
+                    glare = XYq[[0, 1, 3]].copy()
+                    glare[1] = XYq[0] + (XYq[1] - XYq[0]) * 0.6
+                    glare[2] = XYq[0] + (XYq[3] - XYq[0]) * 0.6
+                    cv2.fillConvexPoly(img, i32(glare), (210, 150, 90), AA)
+            self._labels.append((XY, label))
+        items.append((proj.view(c)[2], draw))
+
+    def draw_label(self, img, XY, label):
+        """Name tag above a thing; drawn last so arms never cover it."""
+        top = XY[:, 1].min()
+        S = self.ss
+        fs = 0.42 * S
+        (tw, th_), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, fs, max(1, int(S)))
+        cx = XY[:, 0].mean()
+        p0 = (int(cx - tw / 2 - 5 * S), int(top - th_ - 12 * S))
+        p1 = (int(cx + tw / 2 + 5 * S), int(top - 4 * S))
+        cv2.rectangle(img, p0, p1, (45, 40, 40), -1, AA)
+        cv2.putText(img, label, (p0[0] + int(5 * S), p1[1] - int(4 * S)), cv2.FONT_HERSHEY_SIMPLEX,
+                    fs, (255, 255, 255), max(1, int(S)), AA)
 
     # ---------------------------------------------------------- body
     def body_items(self, items, proj, body, col, bw, has_head):
@@ -1034,8 +1228,12 @@ def composite(bg, layer, ground, proj, S):
     return out.clip(0, 255).astype(np.uint8)
 
 
-def draw_dots(frame, pr, fr, hr):
+def draw_dots(frame, pr, fr, hr, objs=()):
     h, w = frame.shape[:2]
+    for tr in objs:
+        x, y, bw_, bh = tr["box"].astype(int)
+        cv2.rectangle(frame, (x, y), (x + bw_, y + bh), (0, 200, 255), 2, AA)
+        text(frame, NICE_NAMES.get(tr["name"], tr["name"]), (x + 3, max(14, y - 5)), 0.45)
     for lm in (fr.face_landmarks[0][::3] if fr.face_landmarks else []):
         cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 1, (0, 255, 255), -1)
     for lm in (pr.pose_landmarks[0] if pr.pose_landmarks else []):
@@ -1047,7 +1245,8 @@ def draw_dots(frame, pr, fr, hr):
 
 
 HELP = ["Mouse drag: rotate    Double-click / R: reset view", "A / D: turn    W / S: tilt    Space: auto-spin",
-        "C: colors    V: view    L: tracking dots    P: save picture", "+ / -: quality    H: hide help    Q: quit"]
+        "C: colors    V: view    L: tracking dots    P: save picture",
+        "O: objects on/off    + / -: quality    H: hide help    Q: quit"]
 
 
 def text(img, s, org, scale=0.55):
@@ -1171,9 +1370,10 @@ def run_camera(args):
             view.reset()
     cv2.setMouseCallback(win, on_mouse)
 
-    pool = ThreadPoolExecutor(max_workers=3)  # the 3 trackers run at the same time
+    pool = ThreadPoolExecutor(max_workers=4)  # the trackers run at the same time
+    things = ObjectTracker()
     avatar = Avatar(ss=LEVELS[level]["ss"])
-    hud = dict(side=True, help=True, dots=True)
+    hud = dict(side=True, help=True, dots=True, objects=True)
     theme_idx = args.theme
     t_start = time.time()
     last_ts, fps, prev, count, frame_no = -1, 0.0, time.time(), 0, 0
@@ -1194,6 +1394,10 @@ def run_camera(args):
         if pending is not None:  # results of the previous frame
             pframe, futs, pts_, skipped = pending
             pr, fr = futs[0].result(), futs[1].result()
+            if futs[3] is not None:
+                things.update(futs[3].result(), pframe, pts_)
+            elif not hud["objects"]:
+                things.reset()
             # Finger tracking may skip frames to save power: keep the last hands meanwhile.
             hr = futs[2].result() if futs[2] is not None else (last_hr if skipped else NO_HANDS)
             done = (pframe, pr, fr, hr, pts_)
@@ -1207,7 +1411,9 @@ def run_camera(args):
         futs = [pool.submit(trackers.pose(lv["pose"]).detect_for_video, img, ts),
                 pool.submit(trackers.face.detect_for_video, img, ts),
                 pool.submit(trackers.hand.detect_for_video, img, ts)
-                if not skip and wants_hands(last_pr, last_hr, frame_no, lv["hand_every"]) else None]
+                if not skip and wants_hands(last_pr, last_hr, frame_no, lv["hand_every"]) else None,
+                pool.submit(trackers.objects.detect_for_video, img, ts)
+                if hud["objects"] and frame_no % lv["obj_every"] == 0 else None]
         pending = (frame, futs, ts / 1000.0, skip)
 
         if done is None:
@@ -1218,9 +1424,10 @@ def run_camera(args):
         if view.spin:
             view.yaw = (view.yaw + 1.5) % 360
         th = THEMES[theme_idx % len(THEMES)]
-        out = avatar.render(pframe, pr, fr, hr, th, view, tsec)
+        objs = things.visible()
+        out = avatar.render(pframe, pr, fr, hr, th, view, tsec, objs)
         if hud["dots"]:
-            draw_dots(pframe, pr, fr, hr)
+            draw_dots(pframe, pr, fr, hr, objs)
 
         now = time.time()
         fps = 0.9 * fps + 0.1 * (1 / max(now - prev, 1e-6))
@@ -1232,13 +1439,16 @@ def run_camera(args):
                 if now - slow_since > 2:
                     level += 1
                     avatar.reset(LEVELS[level]["ss"])
+                    things.reset()
                     slow_since = None
                     print(f"Running slow ({fps:.0f} fps): switching to {LEVELS[level]['name']} quality")
             else:
                 slow_since = None
         hud["help"] = hud.get("help_forced", now < help_until)
         hud["status"] = (f"{fps:4.1f} fps | quality: {lv['name']}{' (auto)' if auto_q else ''} | "
-                         f"theme: {th['name']} | dots: {'on' if hud['dots'] else 'off'} | H: help")
+                         f"theme: {th['name']} | dots: {'on' if hud['dots'] else 'off'} | "
+                         f"objects: {', '.join(NICE_NAMES.get(o['name'], o['name']) for o in objs) or '-'}"
+                         f"{'' if hud['objects'] else ' (off)'} | H: help")
         cv2.imshow(win, compose(pframe, out, hud))
 
         key = cv2.waitKey(1)
@@ -1252,6 +1462,9 @@ def run_camera(args):
                 hud["side"] = not hud["side"]
             elif ch == "l":
                 hud["dots"] = not hud["dots"]
+            elif ch == "o":
+                hud["objects"] = not hud["objects"]
+                print("Object detection", "on" if hud["objects"] else "off")
             elif ch == "h":
                 hud["help_forced"] = not hud.get("help_forced", now < help_until)
             elif ch == "p":
@@ -1274,6 +1487,7 @@ def run_camera(args):
                 auto_q = False
                 level = max(0, level - 1) if ch in "+=" else min(len(LEVELS) - 1, level + 1)
                 avatar.reset(LEVELS[level]["ss"])
+                things.reset()
                 print("Quality:", LEVELS[level]["name"])
         if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
             break
@@ -1293,17 +1507,22 @@ def run_image(args):
     trackers = Trackers(video=False)
     img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     pr, fr, hr = trackers.pose("pose_full").detect(img), trackers.face.detect(img), trackers.hand.detect(img)
+    things = ObjectTracker()
+    things.update(trackers.objects.detect(img), frame, 0.0)
+    objs = [o for o in things.tracks if o["score"] > 0.35]
     trackers.close()
     th = THEMES[args.theme % len(THEMES)]
     view = View()
     view.yaw, view.pitch = args.yaw, args.pitch
     avatar = Avatar(ss=2)
     for i in range(30 if th.get("auto") else 1):  # let the color sampler settle
-        out = avatar.render(frame, pr, fr, hr, th, view, float(i))
-    draw_dots(frame, pr, fr, hr)
+        for o in objs:
+            o["fresh"] = True
+        out = avatar.render(frame, pr, fr, hr, th, view, float(i), objs)
+    draw_dots(frame, pr, fr, hr, objs)
     cv2.imwrite(args.out, compose(frame, out, dict(side=not args.avatar_only)))
     print(f"Saved {args.out}  (body: {bool(pr.pose_landmarks)}, face: {bool(fr.face_landmarks)}, "
-          f"hands: {len(hr.hand_landmarks)})")
+          f"hands: {len(hr.hand_landmarks)}, things: {[o['name'] for o in objs]})")
 
 
 def main():

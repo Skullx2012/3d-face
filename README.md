@@ -82,6 +82,7 @@ Click the window first so it receives your keys.
 | C | Change color theme (the first theme copies your real colors) |
 | V | Side-by-side or cartoon only |
 | L | Tracking dots on/off |
+| O | Object detection on/off |
 | P | Save a picture |
 | + / - | Quality up / down |
 | H | Show / hide help |
@@ -111,10 +112,17 @@ With `run.bat` / `run.sh`, add the options after it, for example
   hidden (behind a desk, out of frame) are left out instead of flickering.
 - **Colors:** the default theme copies your skin, hair, shirt and pants colors
   from the camera.
+- **Things around you (desktop version):** phones, cups, bottles, laptops,
+  books, remotes, keyboards, scissors, apples, teddy bears and about 70 more
+  everyday things. Each one shows up in the 3D scene as a cartoon prop in its
+  real color, with a name tag. Phones, laptops and TVs get a glowing screen.
+  Something you hold moves with your hand. Something in front of your body is
+  drawn in front of you. Press **O** to turn this off if you want more speed.
 
 ## Speed
 
-- The three trackers run in parallel.
+- The trackers run in parallel. Object detection only runs every few frames
+  (things you hold follow your hand in between).
 - Finger tracking only runs when your hands are likely in view.
 - The camera is read on its own thread, so you always see the newest frame.
 - In `auto` quality (the default) it watches the frame rate and steps down
